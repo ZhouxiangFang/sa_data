@@ -13,8 +13,8 @@ Usage: range/run.sh [--seed SEED] [--selected DATASET [--with_unnatural] [--mixe
 
 Stage 1 (default): train the git20k models on each WildGuardMix subcategory and the random /
 evenly baselines, evaluate them, score the diversity of their training samples and correlate it
-with the harmful score. Stage 2 (--selected DATASET: wildguardmix, wildjailbreak, alert_dpo or
-nemotron): select subsets from DATASET with every select_data.py method, then train and
+with the harmful score. Stage 2 (--selected DATASET: wildguardmix, wildjailbreak, alert_dpo,
+nemotron or resa): select subsets from DATASET with every select_data.py method, then train and
 evaluate them; --mixed_diversity runs the ablation that scores each metric on both strata
 together (metrics only), --with_unnatural the one that keeps the jailbreak types whose prompts
 are not natural language (alert_dpo, nemotron; every method; select_data.py drops them by

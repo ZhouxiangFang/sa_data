@@ -42,7 +42,7 @@ FIGS_DIR = ROOT / "figs"
 
 DATASET = "wildguardmix"  # stage 1's training dataset
 # Stage 2: the datasets select_data.py selects harmful subsets from.
-SELECTION_DATASETS = ("wildguardmix", "wildjailbreak", "alert_dpo", "nemotron")
+SELECTION_DATASETS = ("wildguardmix", "wildjailbreak", "alert_dpo", "nemotron", "resa")
 DEFAULT_SEED = 43
 DEFAULT_NUM_TRAIN = 1800
 DEFAULT_MAX_LENGTH = 4096

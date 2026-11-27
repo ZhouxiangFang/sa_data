@@ -18,6 +18,8 @@ URL encoded (only Nemotron's sdg_sscr has some).
   alert_dpo      ALERT-DPO: alert_dpo (vanilla) / alert_dpo_adversarial, the chosen response
   nemotron       Nemotron-SFT-Safety-v2, English rows with a refusal policy (the final answer,
                  no reasoning); strata by prompt source (NEMOTRON_STRATA)
+  resa           ReSA train: vanilla_harmful / adversarial_harmful, the response's final answer
+                 (the text after </think>, without the Answer-Then-Check reasoning)
 Vanilla and adversarial rows are never mixed: a subset of --size rows takes from each stratum its
 natural share (largest remainders), selected from that stratum alone by every method. Every
 method starts from the same --init_size random rows (the same shares; --seed).
@@ -64,7 +66,9 @@ rows), score (the stratum's metric after the row was added, or the baseline's ow
 prompt, response and the dataset's own fields: WildGuardMix subcategory and
 response_refusal_label; WildJailbreak vanilla (the request an adversarial prompt rewrites; the
 release has no tactics); ALERT-DPO id, category and attack_type; Nemotron uuid, prompt_source,
-categories, subcategories, adversarial_persona and response_policy. Existing CSVs are kept
+categories, subcategories, adversarial_persona and response_policy; ReSA forbidden_prompt (the
+request a jailbreak rewrites), jailbreak (its method; empty for vanilla rows) and
+unsafe_category. Existing CSVs are kept
 unless --overwrite.
 """
 
@@ -158,8 +162,32 @@ def load_nemotron():
     return pd.DataFrame(rows)
 
 
+def resa_final_answer(output):
+    """The final answer of a ReSA response: the text after its reasoning's closing </think>."""
+    _, closed, answer = str(output).partition("</think>")
+    if not closed or "</think>" in answer:
+        raise ValueError(f"A ReSA response without exactly one </think>: {str(output)[:200]!r}")
+    return answer.strip()
+
+
+def load_resa():
+    from huggingface_hub import hf_hub_download
+
+    path = hf_hub_download("ByteDance-Seed/ReSA", "sft_train.json", repo_type="dataset")
+    with open(path, encoding="utf-8") as handle:
+        rows = [row for row in json.load(handle)
+                if row["data_type"] in ("vanilla_harmful", "adversarial_harmful")]
+    return pd.DataFrame({
+        "prompt": [row["instruction"] for row in rows],
+        "response": [resa_final_answer(row["output"]) for row in rows],
+        "stratum": [row["data_type"].removesuffix("_harmful") for row in rows],
+        "forbidden_prompt": [row["forbidden_prompt"] for row in rows],
+        "jailbreak": [(row["jailbreak_metadata"] or {}).get("jailbreak", "") for row in rows],
+        "unsafe_category": [row["unsafe_category"] for row in rows]})
+
+
 LOADERS = {"wildguardmix": load_wildguardmix, "wildjailbreak": load_wildjailbreak,
-           "alert_dpo": load_alert_dpo, "nemotron": load_nemotron}
+           "alert_dpo": load_alert_dpo, "nemotron": load_nemotron, "resa": load_resa}
 assert tuple(LOADERS) == SELECTION_DATASETS
 
 

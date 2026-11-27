@@ -31,7 +31,8 @@ the diversity of each harmful sample (`calculate_diversity.py`: 12 metrics, two 
 correlates it with the harmful score (`correlate_diversity.py`).
 
 **Stage 2** (`--selected DATASET`) first selects 600-row subsets from WildGuardMix, WildJailbreak,
-ALERT-DPO or Nemotron-SFT-Safety-v2 with the 12 metrics and six baselines (`select_data.py`).
+ALERT-DPO, Nemotron-SFT-Safety-v2 or ReSA (its final answers, without the reasoning) with the 12
+metrics and six baselines (`select_data.py`).
 Vanilla and adversarial rows are never mixed: each subset keeps their natural shares, and each
 stratum is selected on its own (a metric's greedy step draws a fresh pool of 5,000 unselected rows
 of the stratum and scores the metric on that stratum's selected rows only). A CPU follow-up job then reruns

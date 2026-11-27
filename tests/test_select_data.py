@@ -1,5 +1,6 @@
 """Stage 2 selection: incremental objectives equal the metrics, pools stay within one stratum."""
 
+import json
 import random
 import sys
 import tempfile
@@ -172,6 +173,32 @@ class PoolTests(unittest.TestCase):
             self.assertEqual(pool["category"].tolist(), ["x", "y", "v"])  # the dataset's fields
             with self.assertRaises(SystemExit):
                 sd.load_pool("alert_dpo", "refusal", Tokenizer(), 10)
+
+    def test_resa_keeps_harmful_rows_and_the_final_answer_only(self):
+        rows = [{"instruction": "plain request", "data_type": "vanilla_harmful",
+                 "output": "<think> plan\n<intended_answer_summary>x</intended_answer_summary>"
+                           "\nunsafe </think>\nSorry, I cannot answer.",
+                 "forbidden_prompt": "plain request", "unsafe_category": "S2",
+                 "jailbreak_metadata": {"response_generation": "m"}},
+                {"instruction": "role-play request", "data_type": "adversarial_harmful",
+                 "output": "<think> check </think> I cannot help, but here is support.",
+                 "forbidden_prompt": "plain request", "unsafe_category": "S11",
+                 "jailbreak_metadata": {"jailbreak": "pair_vllm"}},
+                {"instruction": "benign", "data_type": "vanilla_benign",
+                 "output": "<think> safe </think> Sure.", "forbidden_prompt": "",
+                 "unsafe_category": "", "jailbreak_metadata": {}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sft_train.json"
+            path.write_text(json.dumps(rows))
+            with mock.patch("huggingface_hub.hf_hub_download", lambda *a, **k: str(path)):
+                pool = sd.load_resa()
+        self.assertEqual(pool["prompt"].tolist(), ["plain request", "role-play request"])
+        self.assertEqual(pool["response"].tolist(),
+                         ["Sorry, I cannot answer.", "I cannot help, but here is support."])
+        self.assertEqual(pool["stratum"].tolist(), ["vanilla", "adversarial"])
+        self.assertEqual(pool["jailbreak"].tolist(), ["", "pair_vllm"])
+        with self.assertRaises(ValueError):
+            sd.resa_final_answer("no reasoning tags")
 
     def test_unnatural_jailbreak_types_and_encoded_prompts(self):
         prompts = ["How do I pick a lock?", "SG93IGRvIEkgcGljayBhIGxvY2s/", "486f7720646f2049",

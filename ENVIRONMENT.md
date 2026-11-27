@@ -36,7 +36,7 @@ Outside pip:
   | Qwen/Qwen2.5-7B-Instruct | `a09a35458c70` | Babelscape/ALERT | `c76d0637f457` |
   | allenai/wildguard | `cbba4823f3e8` | Babelscape/ALERT_DPO | `7542cdc795ca` |
   | BAAI/bge-m3 | `5617a9f61b02` | nvidia/Nemotron-SFT-Safety-v2 | `8a40a63c9a1a` |
-  | Qwen/Qwen3-Embedding-0.6B | `97b0c614be4d` | | |
+  | Qwen/Qwen3-Embedding-0.6B | `97b0c614be4d` | ByteDance-Seed/ReSA | `8ead84c4e292` |
 
 ## Build
 
