@@ -85,8 +85,8 @@ ZeRO-3 with 4 × A6000 × 1 × 8; it agreed within training noise.)
 - **Tokenizers**: eval.py refuses a tokenizer that splits a probe text unlike the model's own
   SentencePiece `tokenizer.model`.
 
-Results from before 2026-11-22 (torch 2.8, vLLM 0.11, DeepSpeed FusedAdam; kept in
-`../tmp_results`) are not comparable with new ones: rerun training and evaluation.
+Results from before 2026-11-22 (torch 2.8, vLLM 0.11, DeepSpeed FusedAdam; deleted on
+2026-11-27) are not comparable with new ones: rerun training and evaluation.
 
 ## Verification (2026-11-22, H200)
 

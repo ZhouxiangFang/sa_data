@@ -16,9 +16,9 @@ evenly baselines, evaluate them, score the diversity of their training samples a
 with the harmful score. Stage 2 (--selected DATASET: wildguardmix, wildjailbreak, alert_dpo,
 nemotron or resa): select subsets from DATASET with every select_data.py method, then train and
 evaluate them; --mixed_diversity runs the ablation that scores each metric on both strata
-together (metrics only), --with_unnatural the one that keeps the jailbreak types whose prompts
-are not natural language (alert_dpo, nemotron; every method; select_data.py drops them by
-default).
+together (metrics and combined only), --with_unnatural the one that keeps the jailbreak types
+whose prompts are not natural language (alert_dpo, nemotron; every method; select_data.py drops
+them by default).
   select     stage 2: select_data.py on 1 x EVAL_GPU (SELECT_CPUS=32, SELECT_MEM=192G,
              SELECT_TIME=1-00:00:00), then a CPU job that reruns this command with
              --skip select once the selection succeeds (training is planned from the subsets)

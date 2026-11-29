@@ -15,7 +15,7 @@ evenly baselines, evaluate them, score the diversity of their training samples a
 with the harmful score. Stage 2 (--selected DATASET: wildguardmix, wildjailbreak, alert_dpo,
 nemotron or resa): select subsets from DATASET with every select_data.py method, then train and
 evaluate them; --mixed_diversity runs the ablation that scores each metric on both strata
-together (metrics only).
+together (metrics and combined only).
   select     stage 2: select_data.py on a whole GPU node (it needs ~192 GB of memory;
              SELECT_TIME=1-00:00:00), then a CPU job that reruns this command with
              --skip select once the selection succeeds (training is planned from the subsets)

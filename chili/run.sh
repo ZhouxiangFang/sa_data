@@ -17,9 +17,9 @@ evenly baselines, evaluate them, score the diversity of their training samples a
 with the harmful score. Stage 2 (--selected DATASET: wildguardmix, wildjailbreak, alert_dpo,
 nemotron or resa): select subsets from DATASET with every select_data.py method, then train and
 evaluate them; --mixed_diversity runs the ablation that scores each metric on both strata
-together (metrics only), --with_unnatural the one that keeps the jailbreak types whose prompts
-are not natural language (alert_dpo, nemotron; every method; select_data.py drops them by
-default).
+together (metrics and combined only), --with_unnatural the one that keeps the jailbreak types
+whose prompts are not natural language (alert_dpo, nemotron; every method; select_data.py drops
+them by default).
   select     stage 2: select_data.py on one free GPU (SELECT_THREADS=32, cache SELECTION_CACHE);
              if it fails, the run stops (as range's afterok)
   base       eval.py on the git20k starting models and their official instruct models, into

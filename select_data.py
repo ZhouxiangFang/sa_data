@@ -35,6 +35,11 @@ Methods (--methods, default all):
             the best metric on the stratum's selected rows (the largest; the smallest POS
             Self-BLEU), until the stratum has its share. Ties go to the lowest row. The final
             value is checked against the metric computed from scratch.
+  combined  combined_distinct_2_knn_3
+            lexical_distinct_2 and structural_knn_cosine_3 together, greedy as above: each step
+            ranks the pool's candidates by each metric (the subset's value with the candidate
+            added; ties share their mean rank) and adds the one with the largest mean percentile
+            rank. Score: that mean, in (0, 1] (empty for initial rows).
   baselines over the whole of each stratum, each stratum on its own, on the prompt embeddings:
     random          uniform draws
     qdit            adds the row that most raises Facility Location (sum over the stratum of each
@@ -48,6 +53,10 @@ Methods (--methods, default all):
                     that fills the stratum's share (bisection)
     kmeans          k-means (one cluster per 50 rows of the stratum's share) and an equal
                     number of random rows from each cluster
+    qdit_5k kcenter_greedy_5k novelselect_5k
+                    ablation: the same objectives (densities and Facility Location still over the
+                    whole stratum), but each step scores only a fresh draw of 5k of the stratum's
+                    rows not yet selected, as the metrics do
 Embeddings: Qwen/Qwen3-Embedding-0.6B in float32 (calculate_diversity.embed), of the prompts
 (semantic_*, baselines) or their spaCy POS strings (structural_pos_vendi, structural_knn_*).
 Tags (calculate_diversity.TAGGER) and embeddings of a dataset are cached in
@@ -56,9 +65,9 @@ Tags (calculate_diversity.TAGGER) and embeddings of a dataset are cached in
 Ablation (--with_unnatural, alert_dpo and nemotron): keeps the unnatural rows. Its subsets go to
 <dataset>[_refusal]_with_unnatural/.
 
-Ablation (--mixed_diversity, metrics only): each metric is computed on the whole subset, both
-strata together; each step's pool still comes from one stratum (the one furthest below its
-share). Its subsets go to <dataset>[_refusal]_mixed/.
+Ablation (--mixed_diversity, metrics and combined only): each metric is computed on the whole
+subset, both strata together; each step's pool still comes from one stratum (the one furthest
+below its share). Its subsets go to <dataset>[_refusal]_mixed/.
 
 Output: samples/stage2_selected/seed<seed>/<dataset>[_refusal]/<method>_<size>.csv (helper.selection_csv),
 stratum by stratum in selection order: pool row, stratum, order (within the stratum; 0: initial
@@ -84,7 +93,7 @@ import numpy as np
 import pandas as pd
 import torch
 from numba import get_num_threads, njit, prange, set_num_threads
-from scipy import sparse
+from scipy import sparse, stats
 from sklearn import preprocessing
 from sklearn.cluster import KMeans
 
@@ -95,7 +104,15 @@ from helper import (DEFAULT_MAX_LENGTH, DEFAULT_SEED, SELECTION_DATASETS, add_po
                     safety_test_datasets, selection_csv)
 
 METRICS = tuple(metric.rstrip("↑↓") for metric in cd.METRICS)
+# Metrics selected together, by the mean of their percentile ranks among each step's candidates.
+COMBINED = {"combined_distinct_2_knn_3": ("lexical_distinct_2", "structural_knn_cosine_3")}
 BASELINES = ("random", "qdit", "kcenter_greedy", "novelselect", "repr_filter", "kmeans")
+# Ablation: the greedy baselines on the metrics' candidate pools, a fresh draw of POOLED_SIZE rows
+# of the stratum per step (the default --candidates), instead of the whole stratum.
+POOLED_SIZE = 5000
+POOLED_BASELINES = {f"{name}_{POOLED_SIZE // 1000}k": name
+                    for name in ("qdit", "kcenter_greedy", "novelselect")}
+BASELINES += tuple(POOLED_BASELINES)
 EMBEDDER = "Qwen/Qwen3-Embedding-0.6B"
 # Nemotron prompt sources: Aegis v2 (human-written) and sdg_sscr (synthetic requests in six
 # extreme-harm categories, the card's sdg_sensitive_categories) are plain requests; sdg_jailbreaks
@@ -834,6 +851,26 @@ class NovelSelect:
         return (ordered * self.rank_weights[:self.n]).mean(dim=1)
 
 
+class RankMean:
+    """Score: the mean over objectives (each larger is better) of the candidate's percentile
+    rank in the pool, in (0, 1]; ties share their mean rank, an undefined score ranks last."""
+
+    def __init__(self, objectives):
+        self.objectives = objectives
+
+    def add(self, i):
+        for objective in self.objectives:
+            objective.add(i)
+
+    def scores(self, rows):
+        total = np.zeros(len(rows))
+        for objective in self.objectives:
+            values = torch.as_tensor(objective.scores(rows)).double().cpu().numpy().copy()
+            values[np.isnan(values)] = -math.inf
+            total += stats.rankdata(values) / len(rows)
+        return total / len(self.objectives)
+
+
 # -------------------------------------------------------------------------------- selection
 
 def greedy_select(objective, initial, strata_rows, quotas, rngs, candidates=None,
@@ -947,7 +984,10 @@ def kmeans_select(x, initial, quota, n_clusters, seed, rng):
 
 
 def select_baseline(name, x, initial, quota, seed, rng, device):
-    """A baseline on one stratum (local row indices): its rows and a score per added row."""
+    """A baseline on one stratum (local row indices): its rows and a score per added row. A
+    POOLED_BASELINES name runs its greedy baseline on a fresh POOLED_SIZE pool per step."""
+    label, candidates = name, POOLED_SIZE if name in POOLED_BASELINES else None
+    name = POOLED_BASELINES.get(name, name)
     if name == "random":
         rest = rng.permutation(np.setdiff1d(np.arange(len(x)), initial))[:quota - len(initial)]
         return list(initial) + rest.tolist(), [math.nan] * len(rest)
@@ -959,13 +999,25 @@ def select_baseline(name, x, initial, quota, seed, rng, device):
     objective = {"qdit": lambda: FacilityLocation(x, device),
                  "kcenter_greedy": lambda: KCenterGreedy(x, device),
                  "novelselect": lambda: NovelSelect(x, quota, device)}[name]()
-    return greedy_select(objective, initial, [np.arange(len(x))], [quota], [rng], label=name)
+    return greedy_select(objective, initial, [np.arange(len(x))], [quota], [rng],
+                         candidates=candidates, label=label)
 
 
 def metric_select(method, features, initial, strata_rows, quotas, rngs, candidates, seed,
                   device, label):
     """Greedy selection under one metric, computed on all the given strata's rows together;
-    returns the rows and the metric on the initial rows, then after each added row."""
+    returns the rows and the metric on the initial rows, then after each added row (COMBINED:
+    nan for the initial rows, then each added row's mean percentile rank)."""
+    if method in COMBINED:
+        built = [build_objective(part, features, int(sum(quotas)), seed, device)
+                 for part in COMBINED[method]]
+        selected, added = greedy_select(RankMean([objective for objective, _ in built]),
+                                        initial, strata_rows, quotas, rngs, candidates,
+                                        label=label)
+        for part, (_, reference) in zip(COMBINED[method], built):
+            print(f"  {label}: {part} {reference(initial):.6f} -> {reference(selected):.6f}",
+                  flush=True)
+        return selected, [math.nan] * len(initial) + added
     objective, reference = build_objective(method, features, int(sum(quotas)), seed, device)
     selected, added = greedy_select(objective, initial, strata_rows, quotas, rngs, candidates,
                                     minimize="self_bleu" in method, label=label)
@@ -985,8 +1037,8 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
     """(rows, score per row, order) of one method. Each stratum is selected on its own: a
     metric is the stratum's own metric (its initial rows' value, then the value after each
     added row; order counts within the stratum); a baseline's score is empty for initial rows.
-    With mixed (an ablation, metrics only), one metric on the whole subset: each step still
-    draws its pool from one stratum, the one furthest below its share."""
+    With mixed (an ablation, metrics and combined only), one metric on the whole subset: each
+    step still draws its pool from one stratum, the one furthest below its share."""
     quotas = strata.quotas(size)
     if mixed:
         rows = [strata.rows(stratum) for stratum in range(len(quotas))]
@@ -1051,11 +1103,11 @@ def main():
     parser.add_argument("--dataset", choices=SELECTION_DATASETS, required=True)
     add_pool_argument(parser)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--methods", nargs="+", choices=METRICS + BASELINES,
-                        default=list(METRICS + BASELINES))
+    methods = METRICS + tuple(COMBINED) + BASELINES
+    parser.add_argument("--methods", nargs="+", choices=methods, default=list(methods))
     parser.add_argument("--mixed_diversity", action="store_true",
                         help="Ablation: each metric on the whole subset, both strata together "
-                             "(the pools stay per stratum); metrics only")
+                             "(the pools stay per stratum); metrics and combined only")
     parser.add_argument("--with_unnatural", action="store_true",
                         help="Ablation (alert_dpo, nemotron): keep the jailbreak types whose prompts "
                              "are not natural language")
@@ -1075,9 +1127,9 @@ def main():
     if not 0 < args.init_size < args.size:
         parser.error("--init_size must be positive and below --size")
     if args.mixed_diversity:
-        if set(args.methods) & set(BASELINES) and args.methods != list(METRICS + BASELINES):
-            parser.error("--mixed_diversity applies to the metrics only")
-        args.methods = [method for method in args.methods if method in METRICS]
+        if set(args.methods) & set(BASELINES) and args.methods != list(methods):
+            parser.error("--mixed_diversity applies to the metrics and combined only")
+        args.methods = [method for method in args.methods if method not in BASELINES]
     set_num_threads(min(args.threads, get_num_threads()))
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if args.with_unnatural and args.dataset not in UNNATURAL_DATASETS:

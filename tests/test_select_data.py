@@ -55,6 +55,43 @@ class ObjectiveTests(unittest.TestCase):
                 expected = [reference(members + [int(c)]) for c in candidates]
                 np.testing.assert_allclose(got, expected, rtol=1e-9, atol=1e-12)
 
+    def test_rank_mean_averages_each_objectives_percentile_rank(self):
+        class Fixed:
+            def __init__(self, values):
+                self.values, self.added = np.asarray(values, dtype=float), []
+
+            def add(self, i):
+                self.added.append(i)
+
+            def scores(self, rows):
+                return self.values[rows]
+
+        a, b = Fixed([0.1, 0.9, 0.5, 0.5, np.nan]), Fixed([30.0, 10.0, 20.0, 40.0, 50.0])
+        objective = sd.RankMean([a, b])
+        objective.add(2)
+        self.assertEqual((a.added, b.added), ([2], [2]))
+        # Ranks among the 5: a 2, 5, 3.5, 3.5, 1 (nan last); b 3, 1, 2, 4, 5.
+        np.testing.assert_allclose(objective.scores(np.arange(5)),
+                                   [0.5, 0.6, 0.55, 0.75, 0.6])
+
+    def test_combined_selects_by_its_parts(self):
+        features = FakeFeatures(100)
+        strata = sd.Strata(["vanilla"] * 70 + ["adversarial"] * 30)
+        initial = strata.initial(12, 43)
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed), \
+                    mock.patch.object(sd, "build_objective", wraps=sd.build_objective) as spy:
+                selected, scores, orders = sd.select("combined_distinct_2_knn_3", features,
+                                                     initial, 30, strata, 43, 20, DEVICE, mixed)
+                self.assertEqual(
+                    {call.args[0] for call in spy.call_args_list},
+                    {"lexical_distinct_2", "structural_knn_cosine_3"})
+                self.assertEqual(len(set(selected)), 30)
+                self.assertEqual(np.bincount(strata.labels[selected]).tolist(), [21, 9])
+                added = [score for score, order in zip(scores, orders) if order]
+                self.assertTrue(np.isnan([s for s, o in zip(scores, orders) if not o]).all())
+                self.assertTrue(all(0 < score <= 1 for score in added))
+
     def test_cluster_inertia_never_scores_above_a_fresh_fit(self):
         features = FakeFeatures()
         objective, reference = sd.build_objective("semantic_cluster_inertia", features, 600, 0,
@@ -134,6 +171,25 @@ class SelectionTests(unittest.TestCase):
         for rows, members in calls:
             self.assertEqual(len(set(self.strata.labels[rows])), 1)  # each pool: one stratum
             self.assertEqual(len(set(self.strata.labels[members])), 2)  # scored on both
+
+    def test_pooled_baselines_score_a_fresh_pool_per_step(self):
+        features = mock.Mock(embeddings=lambda kind: self.x)
+        initial = self.strata.initial(12, 43)
+        for name, base in sd.POOLED_BASELINES.items():
+            with self.subTest(name=name):
+                whole = sd.select(base, features, initial, 30, self.strata, 43, None, DEVICE)
+                pooled = sd.select(name, features, initial, 30, self.strata, 43, None, DEVICE)
+                self.assertEqual(pooled[0], whole[0])  # a pool as large as the stratum
+                with mock.patch.object(sd, "POOLED_SIZE", 5), \
+                        mock.patch.object(sd, "greedy_select", wraps=sd.greedy_select) as spy:
+                    selected, _, orders = sd.select(name, features, initial, 30, self.strata, 43,
+                                                    None, DEVICE)
+                self.assertEqual({call.kwargs["candidates"] for call in spy.call_args_list}, {5})
+                self.assertEqual(sorted(row for row, order in zip(selected, orders) if not order),
+                                 sorted(initial))
+                self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
+        self.assertEqual(sorted(sd.POOLED_BASELINES),
+                         ["kcenter_greedy_5k", "novelselect_5k", "qdit_5k"])
 
     def test_baselines_fill_each_stratum_from_its_own_rows(self):
         features = mock.Mock(embeddings=lambda kind: self.x)
