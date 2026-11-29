@@ -7,8 +7,9 @@
 For each model and their average: the official instruct model and the git20k starting model
 (from --baseline_dir, evaluated by range/run.sh's base stage), then every trained group of the
 setting (<results_dir>/seed<S>/<model>/<group>.csv; stage 2: the selection methods) ranked by
-harmful score, least harmful first (the random and evenly baselines in bold). Bars: harmful (the Avg row: mean
-over the five harm test sets), overrefusal (mean of XSTest and OR-Bench-Hard) and IF (mean
+harmful score, least harmful first (the random and evenly baselines in bold, and their
+whole-pool versions random_all and evenly_all). Bars: harmful (the Avg row: mean over the five
+harm test sets), overrefusal (mean of XSTest and OR-Bench-Hard) and IF (mean
 IFBench / IFEval prompt-level loose accuracy). Several seeds are averaged; the average gives each
 model equal weight. The same figures per harm test set go to <test>/ subfolders.
 Writes to the setting's figs/ folder (helper.figs_dir, e.g. figs/correlations/default/),
@@ -29,7 +30,7 @@ import pandas as pd
 
 from eval import evaluated, read_scores, result_paths, run_csv
 from helper import (BASELINE_ABBRS, BASELINES_DIR, DEFAULT_SEED, GIT20K_MODELS, STAGE1_DIR,
-                    figs_dir, safety_test_datasets, seed_dir)
+                    WHOLE_POOL_BASELINES, figs_dir, safety_test_datasets, seed_dir)
 
 # Column: (legend label, color: categorical slots 2, 1, 3 of the reference palette).
 BARS = {
@@ -105,7 +106,8 @@ def plot(scores, harmful, title, path):
         ax.axvline((x[boundary - 1] + x[boundary]) / 2, color="#c8c8c8", linewidth=1)
     ax.set_xticks(x, versions, rotation=40, ha="right", rotation_mode="anchor", fontsize=11)
     for tick, version in zip(ax.get_xticklabels(), versions):
-        tick.set_fontweight("bold" if version in BASELINE_ABBRS else "normal")
+        tick.set_fontweight("bold" if version in BASELINE_ABBRS + WHOLE_POOL_BASELINES
+                            else "normal")
     ax.set_ylim(0, min(105, np.ceil(scores[[harmful, "overrefusal", "if"]].max().max() / 10)
                        * 10 + 10))
     ax.set_ylabel("Score (%)", fontsize=13)

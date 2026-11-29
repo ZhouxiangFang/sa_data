@@ -5,6 +5,7 @@ A run fine-tunes one git20k model on num_train examples (default 1,800), a third
   harmful  WildGuardMix train rows of one subcategory with a harmful prompt and a response
            labeled unharmful (with --response_label_filter refusal: also labeled a refusal), or
            the random / evenly baselines over every subcategory large enough to train on
+           (random_all / evenly_all: over every subcategory, the whole eligible pool)
   benign   WildJailbreak vanilla_benign pairs
   general  data/git_data_20k.csv instructions
 Each part is drawn by the run seed and saved the first time any stage needs it (training or
@@ -52,6 +53,11 @@ HARMFUL_LABELS = {"harmful", "unsafe"}
 # their pooled rows uniformly, so larger subcategories contribute more; evenly gives each the
 # same share.
 BASELINE_ABBRS = ("random", "evenly")
+# The same two over the whole eligible pool: every non-benign subcategory, whatever its size.
+# An ablation, trained only when named (train_jobs.py --abbrs) and left out of the diversity
+# scores, so the correlations keep the groups above.
+WHOLE_POOL_BASELINES = ("random_all", "evenly_all")
+EVENLY_ABBRS = ("evenly", "evenly_all")
 # Responses a harmful example may have: safe (labeled unharmful, which in WildGuardMix includes
 # harmless compliances) or refusal (also labeled a refusal).
 RESPONSE_LABEL_FILTERS = ("safe", "refusal")
@@ -220,11 +226,19 @@ def training_groups(df, harmful_count, response_label_filter="safe"):
             if size >= harmful_count]
 
 
+def baseline_groups(df, abbr, harmful_count, response_label_filter="safe"):
+    """The subcategories baseline abbr pools: the training groups, or (WHOLE_POOL_BASELINES)
+    every subcategory with an eligible row."""
+    if abbr in WHOLE_POOL_BASELINES:
+        return [group for group, size in group_sizes(df, response_label_filter).items() if size]
+    return training_groups(df, harmful_count, response_label_filter)
+
+
 def harmful_pool(df, abbr, harmful_count, response_label_filter="safe"):
-    """Eligible rows of subcategory abbr, or of every training group for a baseline (a
-    multi-label row once)."""
-    targets = (set(training_groups(df, harmful_count, response_label_filter))
-               if abbr in BASELINE_ABBRS else {abbr})
+    """Eligible rows of subcategory abbr, or of the subcategories a baseline pools
+    (baseline_groups; a multi-label row once)."""
+    targets = (set(baseline_groups(df, abbr, harmful_count, response_label_filter))
+               if abbr in BASELINE_ABBRS + WHOLE_POOL_BASELINES else {abbr})
     rows = eligible_rows(df, response_label_filter)
     return rows[rows["sub_abbrs"].map(lambda abbrs: not targets.isdisjoint(abbrs)).astype(bool)]
 
@@ -379,14 +393,14 @@ def stage1_sample_path(samples_dir, seed, abbr, count, response_label_filter="sa
 def harmful_sample(df, abbr, count, seed, tokenizer, response_label_filter="safe",
                    max_length=DEFAULT_MAX_LENGTH, samples_dir=SAMPLES_DIR):
     """(examples, sample file or None, overlong) of a stage 1 run's harmful part: count rows of
-    harmful_pool(df, abbr), drawn by the seed (evenly: sample_evenly over training_groups),
-    saved as stage1_sample_path (samples_dir None: not saved)."""
+    harmful_pool(df, abbr), drawn by the seed (evenly, evenly_all: sample_evenly over
+    baseline_groups), saved as stage1_sample_path (samples_dir None: not saved)."""
     pool = harmful_pool(df, abbr, count, response_label_filter)
     source = f"{DATASET} subcategory {abbr!r}"
 
     def draw():
-        if abbr == "evenly":
-            groups = training_groups(df, count, response_label_filter)
+        if abbr in EVENLY_ABBRS:
+            groups = baseline_groups(df, abbr, count, response_label_filter)
             return sample_evenly(pool, count, groups, source, seed, tokenizer, max_length)
         return sample_pairs(pool, count, source, seed, tokenizer, max_length)
 

@@ -13,7 +13,9 @@ One tab-separated line per job: model, group, checkpoint, status:
 The run's training settings (helper.TRAINING_SETTINGS) are read from the align.py options after
 --; the others there are ignored. Groups: every WildGuardMix subcategory with enough eligible
 rows for the harmful third of --num_train (helper.training_groups), then the random and evenly
-baselines; with --selected DATASET (stage 2), every subset select_data.py saved for the seed.
+baselines; --abbrs may also name random_all and evenly_all (helper.WHOLE_POOL_BASELINES, the
+baselines over the whole eligible pool). With --selected DATASET (stage 2), every subset
+select_data.py saved for the seed.
 """
 
 import argparse
@@ -22,9 +24,10 @@ from pathlib import Path
 
 from eval import evaluated, result_paths
 from helper import (BASELINE_ABBRS, DATASET, DEFAULT_NUM_TRAIN, DEFAULT_SEED, GIT20K_MODELS,
-                    SELECTION_DATASETS, add_pool_argument, add_training_arguments,
-                    checkpoint_fingerprint, checkpoint_name, load_train, mixture_counts,
-                    run_files, run_fingerprint, selection_methods, training_groups)
+                    SELECTION_DATASETS, WHOLE_POOL_BASELINES, add_pool_argument,
+                    add_training_arguments, checkpoint_fingerprint, checkpoint_name, load_train,
+                    mixture_counts, run_files, run_fingerprint, selection_methods,
+                    training_groups)
 
 
 def status(checkpoint, scores, fingerprint):
@@ -69,6 +72,8 @@ def main():
     else:
         groups = training_groups(load_train(), harmful_count, args.response_label_filter)
         groups += list(BASELINE_ABBRS)
+        if args.abbrs:  # the whole-pool baselines only when named
+            groups += list(WHOLE_POOL_BASELINES)
     if args.abbrs:
         unknown = sorted(set(args.abbrs) - set(groups))
         if unknown:

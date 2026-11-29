@@ -88,6 +88,19 @@ class PoolTests(unittest.TestCase):
                                              samples_dir=None)
         self.assertTrue(sample.equals(drawn[["prompt", "response"]]))
 
+    def test_whole_pool_baselines_also_pool_the_small_subcategories(self):
+        # c (3 rows) is too small to train on with 6 examples: only the _all baselines pool it.
+        self.assertEqual(helper.baseline_groups(self.df, "random", 6), ["a", "b"])
+        self.assertEqual(helper.baseline_groups(self.df, "evenly_all", 6), ["a", "b", "c"])
+        self.assertEqual(helper.baseline_groups(self.df, "random_all", 6, "refusal"),
+                         ["a", "b", "c"])
+        self.assertEqual(len(helper.harmful_pool(self.df, "random_all", 6)), 21 + 13 - 1 + 3)
+        sample, _, _ = helper.harmful_sample(self.df, "evenly_all", 9, 43, FakeTokenizer(),
+                                             samples_dir=None)
+        # A third each: all 3 c rows (the a+b row counts for whichever group drew it).
+        self.assertEqual(sample["prompt"].str.startswith("c").sum(), 3)
+        self.assertEqual(len(set(sample["prompt"] + sample["response"])), 9)
+
     def test_training_and_diversity_use_the_same_sample_files(self):
         benign, general = pairs("benign", 20), pairs("general", 20)
         with tempfile.TemporaryDirectory() as directory:

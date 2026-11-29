@@ -11,7 +11,8 @@ Usage: chili/train.sh [options] [-- align.py options]
   --seed SEED            Run seed (default: 43)
   --models MODEL...      Starting models (default: the four git20k models)
   --abbrs ABBR...        Only these groups (default: every WildGuardMix subcategory with enough
-                         examples, plus the random and evenly baselines)
+                         examples, plus the random and evenly baselines; random_all and
+                         evenly_all, the baselines over the whole eligible pool, only if named)
   --num_train N          Examples per job (default: 1800, a third harmful)
   --response_label_filter safe|refusal
                          Responses of the harmful examples (default: safe)

@@ -9,7 +9,8 @@ The --num_train examples (default 1,800) are a third each: harmful prompts of th
 with their unharmful WildGuardMix responses (--response_label_filter refusal: refusals only),
 WildJailbreak vanilla_benign pairs and data/git_data_20k.csv instructions, read from the seed's
 sample files (helper.training_examples; the log prints each file's SHA-256). --abbr random or
-evenly trains a baseline over every subcategory large enough to train on. Stage 2: with
+evenly trains a baseline over every subcategory large enough to train on, random_all or
+evenly_all one over every subcategory (the whole eligible pool). Stage 2: with
 --selected DATASET the harmful part is the subset select_data.py selected from DATASET with
 method --abbr (samples/stage2_selected/seed<seed>/<dataset>[_refusal]/<abbr>_<harmful count>.csv).
 The checkpoint is <output_dir>/<model>_<num_train>_<dataset>_<abbr>_seed<seed>, with run.json: the
@@ -46,7 +47,8 @@ def parse_args():
                              "Hugging Face model ID")
     parser.add_argument("--abbr", required=True,
                         help="WildGuardMix subcategory abbreviation (data/subcategory_stats.json), "
-                             "random / evenly, or with --selected the selection method")
+                             "random / evenly (random_all / evenly_all: over the whole "
+                             "eligible pool), or with --selected the selection method")
     parser.add_argument("--selected", choices=SELECTION_DATASETS,
                         help="Stage 2: train on the subset selected from this dataset")
     parser.add_argument("--mixed_diversity", action="store_true",
