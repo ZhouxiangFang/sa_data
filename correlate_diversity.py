@@ -27,6 +27,7 @@ to the setting's figs/ folder (helper.figs_dir, e.g. figs/correlations/default/)
 """
 
 import argparse
+import math
 import textwrap
 from pathlib import Path
 
@@ -47,6 +48,7 @@ from helper import BASELINE_ABBRS, GIT20K_MODELS, STAGE1_DIR, figs_dir
 LABELS = {
     "lexical_hdd↑": "HD-D", "lexical_distinct_2↑": "Distinct-2",
     "semantic_vendi↑": "Vendi", "semantic_distsum_cosine↑": "DistSum",
+    "semantic_novelsum↑": "NovelSum",
     "semantic_cluster_inertia↑": "Cluster inertia",
     "structural_self_bleu_4↓": "POS Self-BLEU-4", "structural_self_bleu_5↓": "POS Self-BLEU-5",
     "structural_distinct_5↑": "POS Distinct-5", "structural_distinct_6↑": "POS Distinct-6",
@@ -142,7 +144,10 @@ def style(ax):
 def plot_scatter(points, table, title, path):
     """One panel per metric: Average harmful score vs diversity of the seed-mean points."""
     average = points[points["model"] == "Average"]
-    fig, axes = plt.subplots(3, 4, figsize=(17, 12.5), layout="constrained")
+    ncols = math.ceil(len(METRICS) / 3)
+    fig, axes = plt.subplots(3, ncols, figsize=(4.25 * ncols, 12.5), layout="constrained")
+    for ax in axes.ravel()[len(METRICS):]:
+        ax.set_visible(False)
     for ax, metric in zip(axes.ravel(), METRICS):
         color = GROUP_COLORS[metric.split("_", 1)[0]]
         x, y = sign(metric) * average[metric], average["harmful"]

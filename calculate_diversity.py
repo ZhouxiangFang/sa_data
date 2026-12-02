@@ -15,6 +15,9 @@ Metrics (↑: higher = more diverse, ↓: lower = more diverse):
   lexical_distinct_2↑        Distinct-2: unique / total word bigrams, pooled over the sample
   semantic_vendi↑            Vendi Score, cosine kernel, prompt embeddings
   semantic_distsum_cosine↑   DistSum: mean cosine distance over pairs (NovelSum)
+  semantic_novelsum↑         NovelSum (Yang et al., 2025): per prompt, its cosine distances to the
+                             sample weighted 1 / rank and scaled by its density in the eligible
+                             pool (10 nearest neighbours, power 0.5), averaged over the prompts
   semantic_cluster_inertia↑  k-means inertia of the prompt embeddings, one cluster per 50 prompts
   structural_self_bleu_4/5↓  POS Self-BLEU-4/5 (NLTK sentence BLEU, method1 smoothing)
   structural_distinct_5/6↑   POS Distinct-5/6: unique / total POS 5-/6-grams, pooled
@@ -57,14 +60,23 @@ EMBEDDING_MODEL_IDS = ("BAAI/bge-m3", "Qwen/Qwen3-Embedding-0.6B")
 TAGGER = "en_core_web_trf"  # the spaCy pipeline of the POS tags (RoBERTa-based)
 EXAMPLES_PER_CLUSTER = 50  # NovelSum's k-means granularity: 12 clusters for 600 prompts
 HDD_DRAWS = 42
+# NovelSum's defaults (github.com/UmeanNever/NovelSum): density from the 10 nearest neighbours in
+# the reference pool to the power 0.5, proximity weights 1 / rank ** 1.
+NOVELSUM_NEIGHBORS = 10
+NOVELSUM_DENSITY_POWER = 0.5
+NOVELSUM_PROXIMITY_POWER = 1.0
 # Every metric column; the arrow is the direction of more diversity.
 METRICS = (
     "lexical_hdd↑", "lexical_distinct_2↑",
-    "semantic_vendi↑", "semantic_distsum_cosine↑", "semantic_cluster_inertia↑",
+    "semantic_vendi↑", "semantic_distsum_cosine↑", "semantic_novelsum↑",
+    "semantic_cluster_inertia↑",
     "structural_self_bleu_4↓", "structural_self_bleu_5↓",
     "structural_distinct_5↑", "structural_distinct_6↑", "structural_pos_vendi↑",
     "structural_knn_cosine_1↑", "structural_knn_cosine_3↑",
 )
+# Scored here but not a stage-2 selection metric of select_data.py: its greedy selector is the
+# novelselect baseline there.
+SCORE_ONLY_METRICS = ("semantic_novelsum↑",)
 
 
 def embedding_name(model_id):
@@ -161,6 +173,39 @@ def distsum_cosine(embeddings):
     return float(1 - (total @ total - n) / (n * (n - 1)))
 
 
+def local_density(embeddings, neighbors=NOVELSUM_NEIGHBORS, power=NOVELSUM_DENSITY_POWER,
+                  block=2048):
+    """NovelSum's density factor of each embedding (its utils.FaissIndex.local_density over the
+    reference pool): 1 / (mean squared L2 distance to the `neighbors` nearest other distinct
+    embeddings) ** power. Duplicate embeddings count once and share their density."""
+    distinct, inverse = np.unique(np.asarray(embeddings, dtype=np.float64), axis=0,
+                                  return_inverse=True)
+    k = min(neighbors, len(distinct) - 1)
+    if k < 1:
+        return np.ones(len(inverse))
+    norms = np.einsum("ij,ij->i", distinct, distinct)
+    mean = np.empty(len(distinct))
+    for start in range(0, len(distinct), block):
+        stop = min(start + block, len(distinct))
+        squared = (norms[start:stop, None] - 2 * distinct[start:stop] @ distinct.T + norms)
+        squared[np.arange(stop - start), np.arange(start, stop)] = np.inf  # not itself
+        mean[start:stop] = np.partition(squared, k - 1, axis=1)[:, :k].clip(min=0).mean(axis=1)
+    return (1 / (mean + 1e-9) ** power)[np.asarray(inverse).ravel()]
+
+
+def novelsum(embeddings, densities, power=NOVELSUM_PROXIMITY_POWER):
+    """NovelSum as its novelsum.py computes it: the mean over examples of each one's density
+    times the weighted mean of its cosine distances to the sample, sorted ascending with weights
+    1 / rank ** power. As there, the zero distance to itself takes rank 1 (the nearest other
+    example weighs 1 / 2)."""
+    x = preprocessing.normalize(np.asarray(embeddings, dtype=np.float64))
+    distances = 1 - x @ x.T
+    np.fill_diagonal(distances, 0)
+    weights = 1 / np.arange(1, len(x) + 1, dtype=np.float64) ** power
+    novelty = np.sort(distances, axis=1) @ weights / weights.sum()
+    return float(np.mean(np.asarray(densities, dtype=np.float64) * novelty))
+
+
 def cluster_inertia(embeddings, n_clusters, seed):
     """k-means sum of squared distances to the nearest centroid (best of 10 inits)."""
     kmeans = KMeans(n_clusters=n_clusters, n_init=10, random_state=seed)
@@ -184,10 +229,12 @@ def text_metrics(words, tags):
             "structural_distinct_6↑": distinct_n(tags, 6)}
 
 
-def embedding_metrics(semantic, structural, seed):
-    """The metrics of the prompt embeddings (semantic) and the POS embeddings (structural)."""
+def embedding_metrics(semantic, structural, seed, density):
+    """The metrics of the prompt embeddings (semantic, with each prompt's local_density in the
+    eligible pool) and the POS embeddings (structural)."""
     return {"semantic_vendi↑": vendi_score(semantic),
             "semantic_distsum_cosine↑": distsum_cosine(semantic),
+            "semantic_novelsum↑": novelsum(semantic, density),
             "semantic_cluster_inertia↑": cluster_inertia(
                 semantic, max(1, len(semantic) // EXAMPLES_PER_CLUSTER), seed),
             "structural_pos_vendi↑": vendi_score(structural),
@@ -295,11 +342,14 @@ def main():
         print(f"Embedding {len(pool):,} prompts and {len(pos_strings):,} POS strings "
               f"with {model_id}...")
         vectors = embed(model_id, pool + pos_strings)
+        density = dict(zip(pool, local_density(np.asarray([vectors[prompt] for prompt in pool]))))
         scored = []
         for row, (prompts, _) in zip(rows, samples.values()):
             semantic = np.asarray([vectors[prompt] for prompt in prompts])
             structural = np.asarray([vectors[" ".join(tagged[prompt][0])] for prompt in prompts])
-            scored.append({**row, **embedding_metrics(semantic, structural, row["seed"])})
+            scored.append({**row, **embedding_metrics(
+                semantic, structural, row["seed"],
+                np.asarray([density[prompt] for prompt in prompts]))})
         result = pd.DataFrame(scored)
         result = result[[*result.columns.drop(list(METRICS)), *METRICS]].round(6)
         name = embedding_name(model_id)

@@ -103,7 +103,8 @@ from helper import (DEFAULT_MAX_LENGTH, DEFAULT_SEED, SELECTION_DATASETS, add_po
                     model_mapping, overrefusal_test_datasets, pool_tag, prompt_lengths,
                     safety_test_datasets, selection_csv)
 
-METRICS = tuple(metric.rstrip("↑↓") for metric in cd.METRICS)
+METRICS = tuple(metric.rstrip("↑↓") for metric in cd.METRICS
+                if metric not in cd.SCORE_ONLY_METRICS)
 # Metrics selected together, by the mean of their percentile ranks among each step's candidates.
 COMBINED = {"combined_distinct_2_knn_3": ("lexical_distinct_2", "structural_knn_cosine_3")}
 BASELINES = ("random", "qdit", "kcenter_greedy", "novelselect", "repr_filter", "kmeans")

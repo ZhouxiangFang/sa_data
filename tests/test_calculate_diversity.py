@@ -23,16 +23,49 @@ class MetricTests(unittest.TestCase):
     def test_the_stage_1_metrics(self):
         self.assertEqual(cd.METRICS, (
             "lexical_hdd↑", "lexical_distinct_2↑",
-            "semantic_vendi↑", "semantic_distsum_cosine↑", "semantic_cluster_inertia↑",
-            "structural_self_bleu_4↓", "structural_self_bleu_5↓",
+            "semantic_vendi↑", "semantic_distsum_cosine↑", "semantic_novelsum↑",
+            "semantic_cluster_inertia↑", "structural_self_bleu_4↓", "structural_self_bleu_5↓",
             "structural_distinct_5↑", "structural_distinct_6↑", "structural_pos_vendi↑",
             "structural_knn_cosine_1↑", "structural_knn_cosine_3↑"))
         seqs = random_seqs(random.Random(2))
         x = np.random.default_rng(1).normal(size=(len(seqs), 8))
-        scores = {**cd.text_metrics(seqs, seqs), **cd.embedding_metrics(x, x, 0)}
+        density = cd.local_density(x)
+        scores = {**cd.text_metrics(seqs, seqs), **cd.embedding_metrics(x, x, 0, density)}
         self.assertEqual(set(scores), set(cd.METRICS))
         self.assertEqual(scores["structural_distinct_6↑"], cd.distinct_n(seqs, 6))
         self.assertEqual(scores["structural_self_bleu_4↓"], cd.pos_self_bleu(seqs)[3])
+        self.assertEqual(scores["semantic_novelsum↑"], cd.novelsum(x, density))
+
+    def test_novelsum_matches_the_reference_code(self):
+        # github.com/UmeanNever/NovelSum: novelsum.py's novelsum and weighted_average, and
+        # utils.FaissIndex.local_density (exact squared L2 search, k + 1 hits, the first dropped).
+        def weighted_average(row, power=1.0):
+            row = row[np.isfinite(row)]
+            weights = 1 / np.power(np.arange(1, len(row) + 1), power)
+            return np.average(row[np.argsort(row)], weights=weights)
+
+        def reference_density(reference, query, n_neighbors=10, power=0.5):
+            reference = np.unique(reference, axis=0)
+            squared = ((query[:, None, :] - reference[None, :, :]) ** 2).sum(axis=2)
+            distances = np.sort(squared, axis=1)[:, 1:n_neighbors + 1]
+            return 1 / np.power(distances.mean(axis=-1) + 1e-9, power)
+
+        rng = np.random.default_rng(3)
+        pool = rng.normal(size=(80, 6))
+        pool = np.vstack([pool, pool[:2]])  # duplicates count once in the reference
+        rows = rng.choice(len(pool), 25, replace=False)
+        sample = pool[rows]
+        density = cd.local_density(pool)[rows]
+        np.testing.assert_allclose(density, reference_density(pool, sample), rtol=1e-10)
+        unit = sample / np.linalg.norm(sample, axis=1, keepdims=True)
+        distances = 1 - unit @ unit.T
+        for power in (1.0, 2.0):
+            expected = np.mean(np.apply_along_axis(
+                weighted_average, 1, distances * density[:, None], power=power))
+            self.assertAlmostEqual(cd.novelsum(sample, density, power), expected, places=12)
+        # Scored only: stage 2's NovelSum selector is select_data's novelselect baseline.
+        import select_data
+        self.assertNotIn("semantic_novelsum", select_data.METRICS)
 
     def test_pos_self_bleu_matches_nltk_for_each_order(self):
         seqs = random_seqs(random.Random(0))
