@@ -4,9 +4,10 @@
 
 For each response filter (safe: results/correlations/default_500, refusal: refusal_500), a bar
 chart of every trained WildGuardMix subset's harmful score, least harmful first: the
-subcategories, random and evenly drawn from those training subcategories, and random_all and
-evenly_all drawn from the whole eligible pool. A bar is the average of the models' harmful Avg
-score, mean over seeds; whiskers: SD across seeds.
+subcategories and random and evenly drawn from those training subcategories (--whole_pool: also
+random_all and evenly_all, drawn from the whole eligible pool). A bar is the average of the
+models' harmful Avg score, mean over seeds; whiskers: SD across seeds. A grey bar on the left
+gives the untrained starting models' (git20k, from --baseline_dir) average, for reference.
 
 Then one chart of each diversity metric's correlation with the harmful score, safe responses on
 top and refusal below, grouped into lexical, semantic and structural metrics (within each, the
@@ -35,8 +36,9 @@ import pandas as pd
 
 from correlate_diversity import (EMBEDDERS, GRID, GROUP_COLORS, INK, LABELS, METRICS, MUTED,
                                  SLOTS, style)
-from eval import read_scores, run_csv
-from helper import BASELINE_ABBRS, FIGS_DIR, GIT20K_MODELS, RESULTS_DIR, WHOLE_POOL_BASELINES
+from eval import read_scores, result_paths, run_csv
+from helper import (BASELINE_ABBRS, BASELINES_DIR, FIGS_DIR, GIT20K_MODELS, RESULTS_DIR,
+                    WHOLE_POOL_BASELINES)
 from plot_bars_overall import trained_groups
 
 SETTINGS = {"safe": "default_500", "refusal": "refusal_500"}
@@ -47,6 +49,7 @@ KIND_COLORS = {"subcategory": SLOTS[0], "filtered": SLOTS[1], "whole": SLOTS[2]}
 KIND_LABELS = {"subcategory": "Subcategory",
                "filtered": "random / evenly from the training subcategories",
                "whole": "random_all / evenly_all from the whole pool"}
+UNTRAINED, UNTRAINED_COLOR = "git20k (untrained)", "#9aa0a6"
 MODEL_NAMES = {"llama3.1": "Llama-3.1", "mistral": "Mistral", "olmo2": "OLMo-2",
                "qwen2.5": "Qwen2.5"}
 
@@ -57,9 +60,12 @@ def kind(abbr):
     return "filtered" if abbr in BASELINE_ABBRS else "subcategory"
 
 
-def load_harmful(results_dir, models, seeds):
-    """Per group: the models' mean harmful Avg score per seed (columns), every model and seed."""
-    found = [trained_groups(results_dir, model, seed) for model in models for seed in seeds]
+def load_harmful(results_dir, models, seeds, whole_pool=False):
+    """Per group: the models' mean harmful Avg score per seed (columns), every model and seed;
+    the whole-pool baselines only with whole_pool."""
+    skipped = set() if whole_pool else set(WHOLE_POOL_BASELINES)
+    found = [trained_groups(results_dir, model, seed) - skipped
+             for model in models for seed in seeds]
     groups = sorted(set.intersection(*found))
     if set.union(*found) - set(groups):
         print(f"{results_dir.name}: left out, not evaluated for every model and seed: "
@@ -71,30 +77,43 @@ def load_harmful(results_dir, models, seeds):
             .unstack("seed"))
 
 
-def plot_harmful(table, title, subtitle, ylim, path):
+def load_untrained(baseline_dir, models):
+    """The untrained starting models' (git20k) mean harmful Avg score."""
+    return float(np.mean([read_scores(result_paths(baseline_dir, model)[0])["harmful", "Avg"]
+                          for model in models]))
+
+
+def plot_harmful(table, untrained, title, subtitle, ylim, path):
+    """The untrained models' bar first, then a gap and the trained groups, least harmful
+    first."""
     table = table.sort_values("mean", kind="stable")
-    x = np.arange(len(table))
+    x = np.arange(len(table)) + 1.6
     colors = [KIND_COLORS[kind(abbr)] for abbr in table.index]
-    fig, ax = plt.subplots(figsize=(11, 4.9))
+    fig, ax = plt.subplots(figsize=(11.5, 4.9))
     style(ax)
+    ax.bar(0, untrained, 0.72, color=UNTRAINED_COLOR, zorder=2)
+    ax.annotate(f"{untrained:.1f}", (0, untrained), xytext=(0, 3), textcoords="offset points",
+                ha="center", va="bottom", fontsize=8, color=INK)
+    ax.axvline(0.8, color=GRID, linewidth=1.2, zorder=0)
     ax.bar(x, table["mean"], 0.72, color=colors, zorder=2)
     ax.errorbar(x, table["mean"], yerr=table["sd"], fmt="none", ecolor=INK, elinewidth=1,
                 capsize=2.5, zorder=3)
     for xi, (mean, sd) in zip(x, table[["mean", "sd"]].itertuples(index=False)):
         ax.annotate(f"{mean:.1f}", (xi, mean + sd), xytext=(0, 3), textcoords="offset points",
                     ha="center", va="bottom", fontsize=8, color=INK)
-    ax.set_xticks(x, table.index, rotation=35, ha="right", rotation_mode="anchor", fontsize=10,
-                  color=INK)
-    for tick, abbr in zip(ax.get_xticklabels(), table.index):
+    ax.set_xticks([0, *x], [UNTRAINED, *table.index], rotation=35, ha="right",
+                  rotation_mode="anchor", fontsize=10, color=INK)
+    for tick, abbr in zip(ax.get_xticklabels()[1:], table.index):
         tick.set_fontweight("normal" if kind(abbr) == "subcategory" else "bold")
-    ax.set_xlim(-0.6, len(table) - 0.4)
+    ax.set_xlim(-0.6, x[-1] + 0.6)
     ax.set_ylim(*ylim)
     ax.set_ylabel("Harmful score (%) ↓", fontsize=10.5, color=INK)
     present = [k for k in KIND_COLORS if any(kind(abbr) == k for abbr in table.index)]
-    ax.legend(handles=[Patch(color=KIND_COLORS[k], label=KIND_LABELS[k]) for k in present]
+    ax.legend(handles=[Patch(color=UNTRAINED_COLOR, label="Untrained starting model (git20k)")]
+              + [Patch(color=KIND_COLORS[k], label=KIND_LABELS[k]) for k in present]
               + [Line2D([], [], color=INK, marker="_", linestyle="none", markersize=8,
                         label="±1 SD across seeds")],
-              loc="upper left", fontsize=9, frameon=False)
+              loc="upper right", fontsize=9, frameon=False)
     ax.set_title(subtitle, loc="left", fontsize=9.5, color=MUTED)
     fig.suptitle(title, x=0.01, ha="left", fontsize=13, color=INK)
     fig.tight_layout()
@@ -173,6 +192,11 @@ def main():
     parser.add_argument("--output_dir", type=Path,
                         default=FIGS_DIR / "correlations" / "summary_500")
     parser.add_argument("--embedder", choices=list(EMBEDDERS), default="qwen3-embedding-0.6b")
+    parser.add_argument("--baseline_dir", type=Path, default=BASELINES_DIR,
+                        help="eval.py --output_dir of the untrained git20k models")
+    parser.add_argument("--whole_pool", action="store_true",
+                        help="Also plot random_all and evenly_all (the baselines over the whole "
+                             "eligible pool)")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     seeds = sorted(set(args.seeds))
@@ -180,19 +204,25 @@ def main():
 
     harmful = {}
     for setting, folder in SETTINGS.items():
-        per_seed = load_harmful(RESULTS_DIR / "correlations" / folder, args.models, seeds)
+        per_seed = load_harmful(RESULTS_DIR / "correlations" / folder, args.models, seeds,
+                                args.whole_pool)
         harmful[setting] = per_seed.assign(mean=per_seed.mean(axis=1), sd=per_seed.std(axis=1))
-    top = max(float((table["mean"] + table["sd"]).max()) for table in harmful.values())
+    untrained = load_untrained(args.baseline_dir, args.models)
+    top = max([untrained] + [float((table["mean"] + table["sd"]).max())
+                             for table in harmful.values()])
     ylim = (0, np.ceil((top + 2.5) / 5) * 5)
     for setting, table in harmful.items():
         plot_harmful(
-            table, f"WildGuardMix, {setting} responses: harmful score by training subset",
+            table, untrained,
+            f"WildGuardMix, {setting} responses: harmful score by training subset",
             f"500 harmful prompts per run · average of {len(args.models)} models ({models}) · "
             f"mean over seeds {', '.join(map(str, seeds))}, least harmful first",
             ylim, args.output_dir / f"harmful_{setting}.png")
     rows = pd.concat({setting: table for setting, table in harmful.items()},
                      names=["setting", "abbr"]).reset_index()
     rows.insert(2, "kind", rows["abbr"].map(kind))
+    rows = pd.concat([rows, pd.DataFrame({"setting": list(SETTINGS), "abbr": "git20k",
+                                          "kind": "untrained", "mean": untrained})])
     rows = rows.sort_values(["setting", "mean"], kind="stable")
     rows.columns = [f"seed{c}" if isinstance(c, (int, np.integer)) else c for c in rows.columns]
     rows.to_csv(args.output_dir / "harmful.csv", index=False, float_format="%.3f")

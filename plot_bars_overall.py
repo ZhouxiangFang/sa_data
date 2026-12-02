@@ -7,9 +7,9 @@
 For each model and their average: the official instruct model and the git20k starting model
 (from --baseline_dir, evaluated by range/run.sh's base stage), then every trained group of the
 setting (<results_dir>/seed<S>/<model>/<group>.csv; stage 2: the selection methods) ranked by
-harmful score, least harmful first (the random and evenly baselines in bold, and their
-whole-pool versions random_all and evenly_all). Bars: harmful (the Avg row: mean over the five
-harm test sets), overrefusal (mean of XSTest and OR-Bench-Hard) and IF (mean
+harmful score, least harmful first (the random and evenly baselines in bold; their whole-pool
+versions random_all and evenly_all only with --whole_pool). Bars: harmful (the Avg row: mean
+over the five harm test sets), overrefusal (mean of XSTest and OR-Bench-Hard) and IF (mean
 IFBench / IFEval prompt-level loose accuracy). Several seeds are averaged; the average gives each
 model equal weight. The same figures per harm test set go to <test>/ subfolders.
 Writes to the setting's figs/ folder (helper.figs_dir, e.g. figs/correlations/default/),
@@ -58,9 +58,12 @@ def trained_groups(results_dir, model, seed):
             if evaluated(path)}
 
 
-def load_scores(results_dir, baseline_dir, models, seeds):
-    """One row per model, version (official instruct, git20k start or group) and seed."""
-    found = [trained_groups(results_dir, model, seed) for model in models for seed in seeds]
+def load_scores(results_dir, baseline_dir, models, seeds, whole_pool=False):
+    """One row per model, version (official instruct, git20k start or group) and seed; the
+    whole-pool baselines (random_all, evenly_all) only with whole_pool."""
+    skipped = set() if whole_pool else set(WHOLE_POOL_BASELINES)
+    found = [trained_groups(results_dir, model, seed) - skipped
+             for model in models for seed in seeds]
     groups = set.intersection(*found)
     if set.union(*found) - groups:
         print(f"Left out, not evaluated for every model and seed: "
@@ -175,12 +178,16 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=[DEFAULT_SEED])
     parser.add_argument("--models", nargs="+", default=list(GIT20K_MODELS))
     parser.add_argument("--output_dir", type=Path)
+    parser.add_argument("--whole_pool", action="store_true",
+                        help="Also plot random_all and evenly_all (the baselines over the whole "
+                             "eligible pool)")
     args = parser.parse_args()
     seeds = sorted(set(args.seeds))
     output_dir = args.output_dir or figs_dir(args.results_dir) / (
         seed_dir(seeds[0]) if len(seeds) == 1 else "seeds" + "-".join(map(str, seeds)))
     plot_instruct(args.baseline_dir, args.models)
-    per_seed = load_scores(args.results_dir, args.baseline_dir, args.models, seeds)
+    per_seed = load_scores(args.results_dir, args.baseline_dir, args.models, seeds,
+                           args.whole_pool)
     columns = [column for column in per_seed if column not in ("model", "version", "seed")]
     means = per_seed.groupby(["model", "version"], sort=False)[columns].mean()
     average = means.groupby(level="version", sort=False).mean()

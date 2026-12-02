@@ -37,7 +37,8 @@ class PlotTests(unittest.TestCase):
             for model in models:
                 write_results(root, model, 40.0)
                 write_results(root, model.replace("_git20k", "-ins"), 30.0)
-                for abbr, harmful in (("random", 9.0), ("evenly", 8.0), ("toxic", 7.0)):
+                for abbr, harmful in (("random", 9.0), ("evenly", 8.0), ("toxic", 7.0),
+                                      ("random_all", 6.0)):
                     write_results(root, helper.checkpoint_name(model, 1800, abbr, 43), harmful)
             argv = ["plot_bars_overall.py", "--results_dir", directory, "--baseline_dir",
                     directory, "--models", *models]
@@ -49,6 +50,12 @@ class PlotTests(unittest.TestCase):
             scores = pd.read_csv(figures / "scores.csv")
             row = scores.query("model == 'Average' and version == 'toxic'").iloc[0]
             self.assertEqual((row["harmful"], row["if"]), (7.0, 45.0))
+            # The whole-pool baselines only with --whole_pool.
+            self.assertNotIn("random_all", set(scores["version"]))
+            with mock.patch.object(sys, "argv", argv + ["--whole_pool"]):
+                pbo.main()
+            scores = pd.read_csv(figures / "scores.csv")
+            self.assertIn("random_all", set(scores["version"]))
             instruct = pd.read_csv(root / "figs" / "instruct_vs_git20k.csv")
             self.assertEqual(instruct["IFEval_prompt_loose"].tolist(), [60.0] * 6)
             self.assertTrue((root / "figs" / "instruct_vs_git20k.png").exists())
