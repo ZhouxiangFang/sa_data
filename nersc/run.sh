@@ -13,7 +13,7 @@ Usage: nersc/run.sh [--seed SEED] [--selected DATASET [--mixed_diversity]] [--mo
 Stage 1 (default): train the git20k models on each WildGuardMix subcategory and the random /
 evenly baselines, evaluate them, score the diversity of their training samples and correlate it
 with the harmful score. Stage 2 (--selected DATASET: wildguardmix, wildjailbreak, alert_dpo,
-nemotron or resa): select subsets from DATASET with every select_data.py method, then train and
+nemotron or resa): select subsets from DATASET with select_data.py's default methods, then train and
 evaluate them; --mixed_diversity runs the ablation that scores each metric on both strata
 together (metrics and combined only).
   select     stage 2: select_data.py on a whole GPU node (it needs ~192 GB of memory;

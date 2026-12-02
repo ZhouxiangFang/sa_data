@@ -15,7 +15,7 @@ The chili counterpart of range/run.sh (same options, settings and output folders
 Stage 1 (default): train the git20k models on each WildGuardMix subcategory and the random /
 evenly baselines, evaluate them, score the diversity of their training samples and correlate it
 with the harmful score. Stage 2 (--selected DATASET: wildguardmix, wildjailbreak, alert_dpo,
-nemotron or resa): select subsets from DATASET with every select_data.py method, then train and
+nemotron or resa): select subsets from DATASET with select_data.py's default methods, then train and
 evaluate them; --mixed_diversity runs the ablation that scores each metric on both strata
 together (metrics and combined only), --with_unnatural the one that keeps the jailbreak types
 whose prompts are not natural language (alert_dpo, nemotron; every method; select_data.py drops

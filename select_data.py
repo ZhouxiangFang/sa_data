@@ -24,7 +24,8 @@ Vanilla and adversarial rows are never mixed: a subset of --size rows takes from
 natural share (largest remainders), selected from that stratum alone by every method. Every
 method starts from the same --init_size random rows (the same shares; --seed).
 
-Methods (--methods, default all):
+Methods (--methods; default all but qdit, kcenter_greedy and novelselect over the whole stratum,
+which their _5k versions replace since 2026-11-29; the 600-row seed-43 runs have both):
   metrics   lexical_hdd lexical_distinct_2 semantic_vendi semantic_distsum_cosine
             semantic_cluster_inertia structural_self_bleu_4 structural_self_bleu_5
             structural_distinct_5 structural_distinct_6 structural_pos_vendi
@@ -35,11 +36,11 @@ Methods (--methods, default all):
             the best metric on the stratum's selected rows (the largest; the smallest POS
             Self-BLEU), until the stratum has its share. Ties go to the lowest row. The final
             value is checked against the metric computed from scratch.
-  combined  combined_distinct_2_knn_3
-            lexical_distinct_2 and structural_knn_cosine_3 together, greedy as above: each step
-            ranks the pool's candidates by each metric (the subset's value with the candidate
-            added; ties share their mean rank) and adds the one with the largest mean percentile
-            rank. Score: that mean, in (0, 1] (empty for initial rows).
+  combined  combined_distinct_2_knn_3, combined_distinct_2_knn_1
+            lexical_distinct_2 and structural_knn_cosine_3 (or _1) together, greedy as above:
+            each step ranks the pool's candidates by each metric (the subset's value with the
+            candidate added; ties share their mean rank) and adds the one with the largest mean
+            percentile rank. Score: that mean, in (0, 1] (empty for initial rows).
   baselines over the whole of each stratum, each stratum on its own, on the prompt embeddings:
     random          uniform draws
     qdit            adds the row that most raises Facility Location (sum over the stratum of each
@@ -54,9 +55,9 @@ Methods (--methods, default all):
     kmeans          k-means (one cluster per 50 rows of the stratum's share) and an equal
                     number of random rows from each cluster
     qdit_5k kcenter_greedy_5k novelselect_5k
-                    ablation: the same objectives (densities and Facility Location still over the
-                    whole stratum), but each step scores only a fresh draw of 5k of the stratum's
-                    rows not yet selected, as the metrics do
+                    the same objectives (densities and Facility Location still over the whole
+                    stratum), but each step scores only a fresh draw of 5k of the stratum's rows
+                    not yet selected, as the metrics do
 Embeddings: Qwen/Qwen3-Embedding-0.6B in float32 (calculate_diversity.embed), of the prompts
 (semantic_*, baselines) or their spaCy POS strings (structural_pos_vendi, structural_knn_*).
 Tags (calculate_diversity.TAGGER) and embeddings of a dataset are cached in
@@ -106,14 +107,18 @@ from helper import (DEFAULT_MAX_LENGTH, DEFAULT_SEED, SELECTION_DATASETS, add_po
 METRICS = tuple(metric.rstrip("↑↓") for metric in cd.METRICS
                 if metric not in cd.SCORE_ONLY_METRICS)
 # Metrics selected together, by the mean of their percentile ranks among each step's candidates.
-COMBINED = {"combined_distinct_2_knn_3": ("lexical_distinct_2", "structural_knn_cosine_3")}
+COMBINED = {"combined_distinct_2_knn_3": ("lexical_distinct_2", "structural_knn_cosine_3"),
+            "combined_distinct_2_knn_1": ("lexical_distinct_2", "structural_knn_cosine_1")}
 BASELINES = ("random", "qdit", "kcenter_greedy", "novelselect", "repr_filter", "kmeans")
-# Ablation: the greedy baselines on the metrics' candidate pools, a fresh draw of POOLED_SIZE rows
-# of the stratum per step (the default --candidates), instead of the whole stratum.
+# The greedy baselines on the metrics' candidate pools, a fresh draw of POOLED_SIZE rows of the
+# stratum per step (the default --candidates), instead of the whole stratum; they replace the
+# whole-stratum versions in the default --methods.
 POOLED_SIZE = 5000
 POOLED_BASELINES = {f"{name}_{POOLED_SIZE // 1000}k": name
                     for name in ("qdit", "kcenter_greedy", "novelselect")}
 BASELINES += tuple(POOLED_BASELINES)
+DEFAULT_METHODS = METRICS + tuple(COMBINED) + tuple(
+    name for name in BASELINES if name not in POOLED_BASELINES.values())
 EMBEDDER = "Qwen/Qwen3-Embedding-0.6B"
 # Nemotron prompt sources: Aegis v2 (human-written) and sdg_sscr (synthetic requests in six
 # extreme-harm categories, the card's sdg_sensitive_categories) are plain requests; sdg_jailbreaks
@@ -1104,8 +1109,8 @@ def main():
     parser.add_argument("--dataset", choices=SELECTION_DATASETS, required=True)
     add_pool_argument(parser)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    methods = METRICS + tuple(COMBINED) + BASELINES
-    parser.add_argument("--methods", nargs="+", choices=methods, default=list(methods))
+    parser.add_argument("--methods", nargs="+", choices=METRICS + tuple(COMBINED) + BASELINES,
+                        default=list(DEFAULT_METHODS))
     parser.add_argument("--mixed_diversity", action="store_true",
                         help="Ablation: each metric on the whole subset, both strata together "
                              "(the pools stay per stratum); metrics and combined only")
@@ -1128,7 +1133,7 @@ def main():
     if not 0 < args.init_size < args.size:
         parser.error("--init_size must be positive and below --size")
     if args.mixed_diversity:
-        if set(args.methods) & set(BASELINES) and args.methods != list(methods):
+        if set(args.methods) & set(BASELINES) and args.methods != list(DEFAULT_METHODS):
             parser.error("--mixed_diversity applies to the metrics and combined only")
         args.methods = [method for method in args.methods if method not in BASELINES]
     set_num_threads(min(args.threads, get_num_threads()))

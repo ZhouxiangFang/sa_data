@@ -1,5 +1,6 @@
 """Stage 2 selection: incremental objectives equal the metrics, pools stay within one stratum."""
 
+import itertools
 import json
 import random
 import sys
@@ -78,14 +79,12 @@ class ObjectiveTests(unittest.TestCase):
         features = FakeFeatures(100)
         strata = sd.Strata(["vanilla"] * 70 + ["adversarial"] * 30)
         initial = strata.initial(12, 43)
-        for mixed in (False, True):
-            with self.subTest(mixed=mixed), \
+        for (method, parts), mixed in itertools.product(sd.COMBINED.items(), (False, True)):
+            with self.subTest(method=method, mixed=mixed), \
                     mock.patch.object(sd, "build_objective", wraps=sd.build_objective) as spy:
-                selected, scores, orders = sd.select("combined_distinct_2_knn_3", features,
-                                                     initial, 30, strata, 43, 20, DEVICE, mixed)
-                self.assertEqual(
-                    {call.args[0] for call in spy.call_args_list},
-                    {"lexical_distinct_2", "structural_knn_cosine_3"})
+                selected, scores, orders = sd.select(method, features, initial, 30, strata, 43,
+                                                     20, DEVICE, mixed)
+                self.assertEqual({call.args[0] for call in spy.call_args_list}, set(parts))
                 self.assertEqual(len(set(selected)), 30)
                 self.assertEqual(np.bincount(strata.labels[selected]).tolist(), [21, 9])
                 added = [score for score, order in zip(scores, orders) if order]
@@ -190,6 +189,9 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
         self.assertEqual(sorted(sd.POOLED_BASELINES),
                          ["kcenter_greedy_5k", "novelselect_5k", "qdit_5k"])
+        # The default methods take the pooled versions instead of the whole-stratum ones.
+        self.assertEqual(set(sd.METRICS + tuple(sd.COMBINED) + sd.BASELINES)
+                         - set(sd.DEFAULT_METHODS), {"qdit", "kcenter_greedy", "novelselect"})
 
     def test_baselines_fill_each_stratum_from_its_own_rows(self):
         features = mock.Mock(embeddings=lambda kind: self.x)
