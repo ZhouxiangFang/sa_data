@@ -52,6 +52,10 @@ def main():
                         help="With --selected: the mixed-diversity ablation's subsets")
     parser.add_argument("--with_unnatural", action="store_true",
                         help="With --selected: the --with_unnatural ablation's subsets")
+    parser.add_argument("--length_bins", type=int, default=0,
+                        help="With --selected: the --length_bins strata's subsets")
+    parser.add_argument("--length_by_stratum", action="store_true",
+                        help="With --length_bins: select_data.py's --length_by_stratum")
     parser.add_argument("--num_train", type=int, default=DEFAULT_NUM_TRAIN)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--ckpt_dir", type=Path, required=True, help="align.py --output_dir")
@@ -68,7 +72,8 @@ def main():
     if args.selected:
         groups = selection_methods(args.seed, args.selected, harmful_count,
                                    args.response_label_filter, args.mixed_diversity,
-                                   args.with_unnatural)
+                                   args.with_unnatural, args.length_bins,
+                                   args.length_by_stratum)
     else:
         groups = training_groups(load_train(), harmful_count, args.response_label_filter)
         groups += list(BASELINE_ABBRS)
@@ -82,7 +87,8 @@ def main():
         groups = [abbr for abbr in groups if abbr in args.abbrs]
     files = {abbr: run_files(abbr, args.seed, args.num_train, args.response_label_filter,
                              settings["max_length"], args.selected, args.mixed_diversity,
-                             with_unnatural=args.with_unnatural)
+                             with_unnatural=args.with_unnatural, length_bins=args.length_bins,
+                             length_by_stratum=args.length_by_stratum)
              for abbr in groups}
     fingerprints = {(model, abbr): run_fingerprint(model, args.seed, files[abbr], settings)
                     for model in args.models for abbr in groups}

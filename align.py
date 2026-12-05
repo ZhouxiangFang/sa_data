@@ -57,6 +57,11 @@ def parse_args():
     parser.add_argument("--with_unnatural", action="store_true",
                         help="With --selected: the subset of select_data.py's --with_unnatural "
                              "ablation")
+    parser.add_argument("--length_bins", type=int, default=0,
+                        help="With --selected: the subset of select_data.py's --length_bins "
+                             "strata")
+    parser.add_argument("--length_by_stratum", action="store_true",
+                        help="With --length_bins: select_data.py's --length_by_stratum")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
                         help="Run seed: the sampled examples and the training order")
     parser.add_argument("--num_train", type=int, default=DEFAULT_NUM_TRAIN)
@@ -98,7 +103,9 @@ def main():
     train_df, info = training_examples(args.abbr, args.seed, tokenizer, args.num_train,
                                        args.response_label_filter, args.max_length,
                                        selected=args.selected, mixed=args.mixed_diversity,
-                                       with_unnatural=args.with_unnatural)
+                                       with_unnatural=args.with_unnatural,
+                                       length_bins=args.length_bins,
+                                       length_by_stratum=args.length_by_stratum)
     dataset = args.selected or DATASET
     output_dir = args.output_dir / checkpoint_name(args.model, args.num_train, args.abbr,
                                                    args.seed, dataset)

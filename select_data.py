@@ -58,6 +58,12 @@ which their _5k versions replace since 2026-11-29; the 600-row seed-43 runs have
                     the same objectives (densities and Facility Location still over the whole
                     stratum), but each step scores only a fresh draw of 5k of the stratum's rows
                     not yet selected, as the metrics do
+  controls  length_matched_<metric> (not in the default --methods; <metric> is a metric or
+            combined method whose subset must already exist): random rows matched to that
+            subset's prompt lengths (spaCy tokens). In each stratum the same initial rows, then
+            for each row the metric added, a random not-yet-selected row of the same stratum and
+            length; the metric's own rows stay candidates, so one always exists. Score: the
+            row's length.
 Embeddings: Qwen/Qwen3-Embedding-0.6B in float32 (calculate_diversity.embed), of the prompts
 (semantic_*, baselines) or their spaCy POS strings (structural_pos_vendi, structural_knn_*).
 Tags (calculate_diversity.TAGGER) and embeddings of a dataset are cached in
@@ -69,6 +75,16 @@ Ablation (--with_unnatural, alert_dpo and nemotron): keeps the unnatural rows. I
 Ablation (--mixed_diversity, metrics and combined only): each metric is computed on the whole
 subset, both strata together; each step's pool still comes from one stratum (the one furthest
 below its share). Its subsets go to <dataset>[_refusal]_mixed/.
+
+Length strata (--length_bins K): the strata are K prompt-length bins of the whole pool (spaCy
+tokens; equal-size bins by length rank, ties in a fixed random order) instead of vanilla and
+adversarial, so every subset keeps the pool's length distribution; with --mixed_diversity the
+metric is scored on the whole subset and each step's pool comes from the bin furthest below its
+share. Subsets go to <dataset>[_refusal]_length<K>[_mixed]/, with a length_bin column.
+--length_by_stratum keeps vanilla and adversarial apart too: K bins within each (2K strata), a
+metric scoring each of vanilla and adversarial on its own, each step's pool from that one's bin
+furthest below its share (with --mixed_diversity: the whole subset, the bin furthest below of
+all 2K); subsets go to <dataset>[_refusal]_length<K>_by_stratum[_mixed]/.
 
 Output: samples/stage2_selected/seed<seed>/<dataset>[_refusal]/<method>_<size>.csv (helper.selection_csv),
 stratum by stratum in selection order: pool row, stratum, order (within the stratum; 0: initial
@@ -119,6 +135,8 @@ POOLED_BASELINES = {f"{name}_{POOLED_SIZE // 1000}k": name
 BASELINES += tuple(POOLED_BASELINES)
 DEFAULT_METHODS = METRICS + tuple(COMBINED) + tuple(
     name for name in BASELINES if name not in POOLED_BASELINES.values())
+# Controls: random rows with the prompt lengths of a metric's subset (not in the defaults).
+LENGTH_MATCHED = {f"length_matched_{method}": method for method in METRICS + tuple(COMBINED)}
 EMBEDDER = "Qwen/Qwen3-Embedding-0.6B"
 # Nemotron prompt sources: Aegis v2 (human-written) and sdg_sscr (synthetic requests in six
 # extreme-harm categories, the card's sdg_sensitive_categories) are plain requests; sdg_jailbreaks
@@ -274,12 +292,18 @@ def load_pool(dataset, response_label_filter, tokenizer, max_length, with_unnatu
 
 
 class Strata:
-    """Pool rows split into strata (vanilla, adversarial) whose natural shares a subset keeps."""
+    """Pool rows split into strata (vanilla, adversarial; or length bins) whose natural shares a
+    subset keeps. groups (stratum name -> group name, default each its own): the strata that
+    one metric scores together (a metric's pool still comes from one stratum per step)."""
 
-    def __init__(self, names):
-        self.names = sorted(set(names), key=["vanilla", "adversarial"].index)
+    def __init__(self, names, order=("vanilla", "adversarial"), groups=None):
+        self.names = sorted(set(names), key=list(order).index)
         self.labels = np.asarray([self.names.index(name) for name in names], dtype=np.int64)
         self.sizes = np.bincount(self.labels, minlength=len(self.names))
+        groups = groups or {name: name for name in self.names}
+        keys = list(dict.fromkeys(groups[name] for name in self.names))
+        self.groups = [[i for i, name in enumerate(self.names) if groups[name] == key]
+                       for key in keys]
 
     def quotas(self, total):
         """Rows per stratum in a subset of `total`: the shares, rounded by largest remainders."""
@@ -1053,18 +1077,24 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
                                          candidates, seed, device, f"{method} (mixed)")
         return selected, scores, [0] * len(initial) + list(range(1, size - len(initial) + 1))
     selected, scores, orders = [], [], []
-    for stratum, quota in enumerate(quotas):
-        rows = strata.rows(stratum)
-        start = [int(row) for row in rows if row in set(initial)]
-        label = f"{method} ({strata.names[stratum]})"
-        rng = np.random.default_rng((seed, stratum))
+    initial = set(int(row) for row in initial)
+    # A baseline fills each stratum on its own; a metric scores each group of strata together.
+    units = ([[stratum] for stratum in range(len(quotas))] if method in BASELINES
+             else strata.groups)
+    for unit in units:
+        rows = [strata.rows(stratum) for stratum in unit]
+        start = [int(row) for part in rows for row in part if int(row) in initial]
+        rngs = [np.random.default_rng((seed, stratum)) for stratum in unit]
+        quota = int(sum(quotas[stratum] for stratum in unit))
         if method in BASELINES:
-            local = [int(i) for i in np.flatnonzero(np.isin(rows, start))]
-            picked, added = select_baseline(method, features.embeddings("semantic")[rows], local,
-                                            quota, seed, rng, device)
-            picked, added = [int(rows[i]) for i in picked], [math.nan] * len(start) + added
+            local = [int(i) for i in np.flatnonzero(np.isin(rows[0], start))]
+            picked, added = select_baseline(method, features.embeddings("semantic")[rows[0]],
+                                            local, quota, seed, rngs[0], device)
+            picked, added = [int(rows[0][i]) for i in picked], [math.nan] * len(start) + added
         else:
-            picked, added = metric_select(method, features, start, [rows], [quota], [rng],
+            label = f"{method} ({' + '.join(strata.names[stratum] for stratum in unit)})"
+            picked, added = metric_select(method, features, start, rows,
+                                          [quotas[stratum] for stratum in unit], rngs,
                                           candidates, seed, device, label)
         if device == "cuda":
             torch.cuda.empty_cache()
@@ -1103,13 +1133,63 @@ def build_objective(metric, features, size, seed, device):
     return KnnCosine(x, k, device), lambda rows: cd.knn_cosine_distance(x[rows], k)
 
 
+def length_bins(lengths, bins, within=None):
+    """Bin (1..bins) of each row: equal-size bins by length rank, ties in a fixed random order;
+    with within (a label per row), bins of each label's rows on their own."""
+    lengths = np.asarray(lengths)
+    within = np.zeros(len(lengths)) if within is None else np.asarray(within)
+    tie = np.random.default_rng(0).random(len(lengths))
+    labels = np.empty(len(lengths), dtype=np.int64)
+    for value in np.unique(within):
+        rows = np.flatnonzero(within == value)
+        order = rows[np.lexsort((tie[rows], lengths[rows]))]
+        labels[order] = np.arange(len(rows)) * bins // len(rows)
+    return labels + 1
+
+
+def length_matched_select(reference, lengths, initial, strata, seed):
+    """A random control for a reference subset (pool rows): in each stratum the initial rows,
+    then for each of the reference's other rows a random not-yet-selected row of the stratum
+    with the same length (lengths[row]). The reference rows stay candidates, so a row of that
+    length always exists. Returns (rows, scores, orders) like select; a score is the length."""
+    initial = set(int(row) for row in initial)
+    selected, scores, orders = [], [], []
+    for stratum in range(len(strata.names)):
+        rows = strata.rows(stratum)
+        free = {}
+        for row in np.random.default_rng((seed, stratum, 1)).permutation(rows):
+            if int(row) not in initial:
+                free.setdefault(int(lengths[row]), []).append(int(row))
+        start = [int(row) for row in rows if int(row) in initial]
+        targets = [int(row) for row in reference
+                   if strata.labels[row] == stratum and int(row) not in initial]
+        picked = [free[int(lengths[target])].pop() for target in targets]
+        selected += start + picked
+        scores += [math.nan] * len(start) + [int(lengths[row]) for row in picked]
+        orders += [0] * len(start) + list(range(1, len(picked) + 1))
+    return selected, scores, orders
+
+
+def reference_rows(path, pool, initial):
+    """The pool rows of a saved subset, checked against this pool and the initial rows."""
+    if not path.is_file():
+        raise SystemExit(f"{path} is missing: select its method first")
+    subset = pd.read_csv(path, keep_default_na=False, dtype=str)
+    rows, orders = subset["row"].astype(int).to_numpy(), subset["order"].astype(int).to_numpy()
+    if (rows.max() >= len(pool) or (pool["prompt"].to_numpy()[rows] != subset["prompt"]).any()
+            or set(rows[orders == 0].tolist()) != set(initial)):
+        raise SystemExit(f"{path} does not match this pool or its initial rows")
+    return rows.tolist()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", choices=SELECTION_DATASETS, required=True)
     add_pool_argument(parser)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--methods", nargs="+", choices=METRICS + tuple(COMBINED) + BASELINES,
+    parser.add_argument("--methods", nargs="+",
+                        choices=METRICS + tuple(COMBINED) + BASELINES + tuple(LENGTH_MATCHED),
                         default=list(DEFAULT_METHODS))
     parser.add_argument("--mixed_diversity", action="store_true",
                         help="Ablation: each metric on the whole subset, both strata together "
@@ -1117,6 +1197,13 @@ def main():
     parser.add_argument("--with_unnatural", action="store_true",
                         help="Ablation (alert_dpo, nemotron): keep the jailbreak types whose prompts "
                              "are not natural language")
+    parser.add_argument("--length_bins", type=int, default=0,
+                        help="Strata: this many prompt-length bins of the whole pool instead of "
+                             "vanilla / adversarial")
+    parser.add_argument("--length_by_stratum", action="store_true",
+                        help="With --length_bins: the bins within vanilla and within adversarial "
+                             "(a metric still scores each of them on its own; with "
+                             "--mixed_diversity the whole subset)")
     parser.add_argument("--size", type=int, default=600, help="Subset size (default: 600)")
     parser.add_argument("--init_size", type=int, default=50,
                         help="Random rows every method starts from (default: 50)")
@@ -1133,6 +1220,8 @@ def main():
     if not 0 < args.init_size < args.size:
         parser.error("--init_size must be positive and below --size")
     if args.mixed_diversity:
+        if set(args.methods) & set(LENGTH_MATCHED):
+            parser.error("--mixed_diversity has no length_matched controls")
         if set(args.methods) & set(BASELINES) and args.methods != list(DEFAULT_METHODS):
             parser.error("--mixed_diversity applies to the metrics and combined only")
         args.methods = [method for method in args.methods if method not in BASELINES]
@@ -1140,11 +1229,17 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if args.with_unnatural and args.dataset not in UNNATURAL_DATASETS:
         parser.error(f"--with_unnatural applies to {' and '.join(UNNATURAL_DATASETS)}")
+    if args.length_bins < 0 or (args.length_by_stratum and not args.length_bins):
+        parser.error("--length_bins must be positive (--length_by_stratum needs it)")
     paths = {method: selection_csv(args.seed, args.dataset, method, args.size,
                                    args.response_label_filter, args.mixed_diversity,
-                                   args.with_unnatural)
+                                   args.with_unnatural, args.length_bins,
+                                   args.length_by_stratum)
              for method in args.methods}
-    pending = [method for method in args.methods if args.overwrite or not paths[method].exists()]
+    # The controls last: they read the subsets of their metrics.
+    pending = sorted((method for method in args.methods
+                      if args.overwrite or not paths[method].exists()),
+                     key=lambda method: method in LENGTH_MATCHED)
     print(f"{args.dataset}, seed {args.seed}: {len(pending)} of {len(args.methods)} selections "
           "to run", flush=True)
     if not pending:
@@ -1154,7 +1249,25 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(model_mapping.get(args.model, args.model))
     pool = load_pool(args.dataset, args.response_label_filter, tokenizer, args.max_length,
                      args.with_unnatural)
-    strata = Strata(pool["stratum"].tolist())
+    features = Features(pool["prompt"].tolist(), args.cache_dir / cd.TAGGER / args.dataset,
+                        args.num_proc)
+    lengths = np.asarray([len(words) for words in features.words])
+    if args.length_bins:
+        by = pool["stratum"].to_numpy() if args.length_by_stratum else None
+        pool["length_bin"] = length_bins(lengths, args.length_bins, by)
+        prefixes = [f"{name}_" for name in ("vanilla", "adversarial")] if by is not None else [""]
+        names = [f"{prefix}length{bin_}" for prefix in prefixes
+                 for bin_ in range(1, args.length_bins + 1)]
+        cells = [f"{stratum}_length{bin_}" if by is not None else f"length{bin_}"
+                 for stratum, bin_ in zip(pool["stratum"], pool["length_bin"])]
+        groups = ({name: name.rsplit("_", 1)[0] for name in names} if by is not None
+                  else None)
+        strata = Strata(cells, [name for name in names if name in set(cells)], groups)
+        print("Length bins (tokens): " + ", ".join(
+            f"{name} {lengths[strata.rows(i)].min()}-{lengths[strata.rows(i)].max()}"
+            for i, name in enumerate(strata.names)), flush=True)
+    else:
+        strata = Strata(pool["stratum"].tolist())
     initial = strata.initial(args.init_size, args.seed)
     print("Strata (pool / initial / subset): " + ", ".join(
         f"{name} {size:,} / {start} / {final}" for name, size, start, final in zip(
@@ -1166,13 +1279,23 @@ def main():
         if start < max(4, quota // cd.EXAMPLES_PER_CLUSTER):
             parser.error(f"--init_size gives {name} {start} initial rows; it needs "
                          f"{max(4, quota // cd.EXAMPLES_PER_CLUSTER)}")
-    features = Features(pool["prompt"].tolist(), args.cache_dir / cd.TAGGER / args.dataset,
-                        args.num_proc)
     for method in pending:
         start = time.time()
-        selected, scores, orders = select(method, features, initial, args.size, strata,
-                                          args.seed, args.candidates, device,
-                                          args.mixed_diversity)
+        if method in LENGTH_MATCHED:
+            reference = reference_rows(
+                selection_csv(args.seed, args.dataset, LENGTH_MATCHED[method], args.size,
+                              args.response_label_filter, args.mixed_diversity,
+                              args.with_unnatural, args.length_bins,
+                              args.length_by_stratum), pool, initial)
+            selected, scores, orders = length_matched_select(reference, lengths, initial,
+                                                             strata, args.seed)
+            print(f"  {method}: {len(set(selected) & set(reference)) - len(initial)} of its "
+                  f"{args.size - len(initial)} added rows are also {LENGTH_MATCHED[method]}'s",
+                  flush=True)
+        else:
+            selected, scores, orders = select(method, features, initial, args.size, strata,
+                                              args.seed, args.candidates, device,
+                                              args.mixed_diversity)
         counts = np.bincount(strata.labels[selected], minlength=len(strata.names))
         if len(set(selected)) != args.size or (counts != strata.quotas(args.size)).any():
             raise SystemExit(f"{method}: {len(set(selected))} rows, strata {counts.tolist()}")

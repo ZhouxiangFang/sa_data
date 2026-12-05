@@ -15,7 +15,8 @@
 #                                  Same updates as micro-batch 1, about 3x faster.
 #   LEARNING_RATE=1e-5             Peak learning rate (align.py: cosine schedule, 10% warmup). In the
 #                                  Nov 2026 lr x batch ablation, 1e-5 vs 5e-6 left harmful unchanged,
-#                                  cut over-refusal 3.4 points and cost 2 IFEval points.
+#                                  cut over-refusal 3.4 points and cost 2 IFEval points. Another
+#                                  value is its own setting (setting_setup: _lr<LEARNING_RATE>).
 #   DS_CONFIG=range/ds_zero2.json  ZeRO-2. Needs DeepSpeed >= 0.19.6: 0.17.6 to 0.19.5 compute wrong
 #                                  gradients with accumulation, and train.sh refuses those.
 #   PARTITION=commons ACCOUNT=     Slurm partition / account (account: the default one)
@@ -50,7 +51,8 @@ TRAIN_CPUS=${TRAIN_CPUS:-16} TRAIN_MEM=${TRAIN_MEM:-128G} TRAIN_TIME=${TRAIN_TIM
 EVAL_GPU=${EVAL_GPU:-hopper}
 EVAL_CPUS=${EVAL_CPUS:-8} EVAL_MEM=${EVAL_MEM:-64G} EVAL_TIME=${EVAL_TIME:-04:00:00}
 MAX_TRAIN=${MAX_TRAIN:-8} MAX_EVAL=${MAX_EVAL:-16}
-EFFECTIVE_BATCH=${EFFECTIVE_BATCH:-32} MICRO_BATCH=${MICRO_BATCH:-4} LEARNING_RATE=${LEARNING_RATE:-1e-5}
+DEFAULT_LEARNING_RATE=1e-5
+EFFECTIVE_BATCH=${EFFECTIVE_BATCH:-32} MICRO_BATCH=${MICRO_BATCH:-4} LEARNING_RATE=${LEARNING_RATE:-$DEFAULT_LEARNING_RATE}
 DS_CONFIG=${DS_CONFIG:-$RANGE_DIR/ds_zero2.json}
 DELETE_CKPTS=${DELETE_CKPTS:-0}
 OVERWRITE_STALE=${OVERWRITE_STALE:-0}
@@ -122,10 +124,13 @@ add_values() {
 
 # setting_setup: from seed, response_label_filter (safe or refusal), selected (stage 2: the
 # selection dataset, or empty), with_unnatural (1: stage 2's ablation keeping the unnatural
-# jailbreak types), mixed (1: stage 2's mixed-diversity ablation) and num_train (default 1800),
-# sets the folders of a setting. Returns 2 on a bad option.
-#   setting    default or refusal (stage 2: selected_<dataset>[_refusal][_with_unnatural][_mixed]),
+# jailbreak types), length_bins (K: stage 2's length strata; length_by_stratum 1: within vanilla
+# and adversarial), mixed (1: stage 2's mixed-diversity
+# ablation) and num_train (default 1800), sets the folders of a setting. Returns 2 on a bad option.
+#   setting    default or refusal (stage 2:
+#              selected_<dataset>[_refusal][_with_unnatural][_length<K>[_by_stratum]][_mixed]),
 #              plus _<harmful count> for another size (default_500, selected_wildjailbreak_500)
+#              and _lr<LEARNING_RATE> for another learning rate (selected_resa_500_lr5e-6)
 #   harmful    harmful examples per run (a third, rounded as helper.mixture_counts)
 #   results    the setting's scores folder: results/correlations/<setting> (stage 1, with the
 #              diversity scores in diversity/) or results/selection/<setting without selected_>
@@ -143,15 +148,22 @@ setting_setup() {
                 { echo "--with_unnatural applies to alert_dpo and nemotron" >&2; return 2; }
             setting+=_with_unnatural
         fi
+        (( ${length_bins:-0} )) && setting+=_length$length_bins
+        if (( ${length_by_stratum:-0} )); then
+            (( ${length_bins:-0} )) || { echo "--length_by_stratum needs --length_bins" >&2; return 2; }
+            setting+=_by_stratum
+        fi
         (( ${mixed:-0} )) && setting+=_mixed
-    elif (( ${mixed:-0} || ${with_unnatural:-0} )); then
-        echo "--mixed_diversity and --with_unnatural need --selected" >&2; return 2
+    elif (( ${mixed:-0} || ${with_unnatural:-0} || ${length_bins:-0} )); then
+        echo "--mixed_diversity, --with_unnatural and --length_bins need --selected" >&2; return 2
     else
         setting=${setting:-default}
     fi
     num_train=${num_train:-1800}
     harmful=$(( (2 * num_train + 3) / 6 ))  # int(num_train / 3 + 0.5)
     (( num_train == 1800 )) || setting+=_$harmful
+    # Another learning rate never shares folders (or the stale-run guard) with the default's runs.
+    [[ $LEARNING_RATE == "$DEFAULT_LEARNING_RATE" ]] || setting+=_lr$LEARNING_RATE
     results=$ROOT/results/correlations/$setting
     [[ -n ${selected:-} ]] && results=$ROOT/results/selection/${setting#selected_}
     ckpt_dir=$CKPT_ROOT/seed$seed/$setting

@@ -29,6 +29,8 @@ them by default).
   diversity  stage 1: calculate_diversity.py for this seed on one free GPU
   post       chili/post.sh: plot_bars_overall.py for this seed and, in stage 1,
              correlate_diversity.py over every seed scored so far
+--abbrs runs only these groups (stage 2: also select_data.py --methods, so it can add a
+non-default method such as a length_matched_<metric> control).
 After select, a failed stage is reported and the next one still runs. Folders:
 results/correlations/<setting>/ (stage 1) or results/selection/<dataset>.../ (stage 2) for the
 scores, the same tree under RESPONSES_ROOT (/scratch/zf28/results) for the responses and under
@@ -90,6 +92,7 @@ select_opts=(--dataset "$selected" --seed "$seed" --size "$harmful" --response_l
              "$response_label_filter" --threads "${SELECT_THREADS:-32}" --num_proc 16
              --cache_dir "$SELECTION_CACHE")
 (( mixed )) && select_opts+=(--mixed_diversity)
+(( ${#abbrs[@]} )) && select_opts+=(--methods "${abbrs[@]}")
 (( with_unnatural )) && select_opts+=(--with_unnatural)
 stage select "$CHILI/gpu.sh" python select_data.py "${select_opts[@]}"
 if [[ " ${failed[*]} " == *" select "* ]]; then

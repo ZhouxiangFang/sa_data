@@ -1,0 +1,546 @@
+"""Stage-2 summary figures: subset size, the mixed-diversity and unnatural-prompt ablations, and
+every selection method at one subset size.
+
+    python plot_stage2_summary.py
+    python plot_stage2_summary.py --figures methods --method_sizes 600 \
+        --datasets wildguardmix wildjailbreak alert_dpo nemotron
+
+Every number is one seed's (--seed) harmful score: the Avg row (mean over the five harm test
+sets) of the scores CSVs in <results_dir>/<setting>/seed<S>/<model>/<method>.csv, averaged over
+the git20k models (a method counts only if every model has it). Lower is better. Settings:
+<dataset>[_mixed|_with_unnatural][_<harmful>] (no suffix at the default 600 harmful examples).
+
+  size       size_spread.png: per dataset, a line per method through its harmful score at
+             each --sizes (the harmful training examples; methods trained at every size) over
+             a band from the best to the worst, and a panel of that best-to-worst gap: mean
+             ± SD across the datasets that have every size; size_gap.png: that panel alone.
+  mixed      mixed.png: a panel of bars per dataset with a <dataset>_mixed setting: each
+             method's harmful score with diversity scored on the vanilla and adversarial strata
+             separately (default) and on the mixed subset (--mixed_diversity), side by side.
+  unnatural  unnatural.png: one row of bars per dataset with a <dataset>_with_unnatural
+             setting: each method's harmful score keeping the non-natural-language jailbreaks
+             (--with_unnatural) and dropping them (default), side by side, grouped by family.
+  methods    methods_<size>.png per --method_sizes: a bar per method of its harmful score per
+             dataset and averaged over the datasets (methods that every dataset has), least
+             harmful first; the greedy baselines over the metrics' 5k candidate pool (_5k) are
+             hatched, those over the whole stratum solid.
+  length     length_<size>.png per --method_sizes: per dataset, each metric with a
+             length_matched_<metric> control (select_data.py) next to that control, random
+             dashed; the controls stay out of the other figures.
+  in_domain  in_domain_<size>.png per --method_sizes: the same bars of each method's harmful
+             score on its training dataset's own test set (IN_DOMAIN: WildGuardMix,
+             WildJailbreak, and Nemotron → Aegis 2.0).
+
+Writes to <output_dir>/seed<S>/ (default figs/selection/summary/): the figures and a CSV per
+figure with every plotted number (and the overrefusal Avg alongside).
+"""
+
+import argparse
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.patheffects as effects
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+import numpy as np
+import pandas as pd
+
+from correlate_diversity import GRID, GROUP_COLORS, INK, LABELS, MUTED, style
+from eval import read_scores, run_csv
+from helper import (DEFAULT_NUM_TRAIN, DEFAULT_SEED, FIGS_DIR, GIT20K_MODELS, RESULTS_DIR,
+                    SELECTION_DATASETS, mixture_counts, seed_dir)
+from plot_bars_overall import trained_groups
+
+DEFAULT_HARMFUL = mixture_counts(DEFAULT_NUM_TRAIN)[0]
+SIZES = (300, 400, 500, DEFAULT_HARMFUL, 1000)
+FIGURES = ("size", "mixed", "unnatural", "methods", "in_domain", "length")
+CONTROL = "length_matched_"
+# Each training dataset's in-domain harm test set (Nemotron's Aegis v2 rows are Aegis 2.0's
+# training split; the Aegis test set is its validation and test splits).
+IN_DOMAIN = {"wildguardmix": "wildguardmix", "wildjailbreak": "wildjailbreak", "nemotron": "aegis"}
+TEST_NAMES = {"wildguardmix": "WildGuardMix test", "wildjailbreak": "WildJailbreak test",
+              "aegis": "Aegis 2.0 test"}
+DATASET_NAMES = {"wildguardmix": "WildGuardMix", "wildjailbreak": "WildJailbreak",
+                 "alert_dpo": "ALERT-DPO", "nemotron": "Nemotron", "resa": "ReSA"}
+METHOD_LABELS = {metric.rstrip("↑↓"): label for metric, label in LABELS.items()} | {
+    "combined_distinct_2_knn_3": "Distinct-2 + POS KNN-3",
+    "combined_distinct_2_knn_1": "Distinct-2 + POS KNN-1",
+    "random": "Random", "qdit": "QDIT", "kcenter_greedy": "k-center greedy",
+    "novelselect": "NovelSelect", "repr_filter": "Repr. filter", "kmeans": "k-means"}
+POOLED = "_5k"
+FAMILIES = ("lexical", "structural", "semantic", "combined", "baseline")
+# Families: categorical slots 1-3 (as in stage 1), violet (slot 7) and a neutral grey.
+FAMILY_COLORS = GROUP_COLORS | {"combined": "#6a4ce2", "baseline": "#80868b"}
+FAMILY_LABELS = {"lexical": "Lexical", "structural": "Structural (POS)",
+                 "semantic": "Semantic", "combined": "Combined (Distinct-2 + POS KNN)",
+                 "baseline": "Baseline"}
+# KEPT: a light step of the accent blue (before → after: one hue, two shades).
+ACCENT, KEPT = "#2a78d6", "#9fc3ee"
+
+
+def setting(dataset, size, ablation=""):
+    return f"{dataset}{ablation}{'' if size == DEFAULT_HARMFUL else f'_{size}'}"
+
+
+def family(method):
+    prefix = method.split("_")[0]
+    return prefix if prefix in FAMILIES else "baseline"
+
+
+def label(method, methods=()):
+    """Display name; a whole-stratum baseline says so when its _5k version is also shown."""
+    if method.endswith(POOLED):
+        return f"{METHOD_LABELS[method.removesuffix(POOLED)]} (5k pool)"
+    name = METHOD_LABELS.get(method, method)
+    return f"{name} (whole stratum)" if method + POOLED in methods else name
+
+
+def load(results_dir, name, models, seed, test="Avg"):
+    """Harmful (the Avg row or one test set's) and overrefusal Avg, mean over the models, of
+    each method every model has."""
+    folder = Path(results_dir) / name
+    if not folder.is_dir():
+        return pd.DataFrame(columns=["harmful", "overrefusal"])
+    methods = set.intersection(*(trained_groups(folder, model, seed) for model in models))
+    rows = []
+    for method in sorted(methods):
+        scores = [read_scores(run_csv(folder, model, method, seed)) for model in models]
+        rows.append({"method": method,
+                     "harmful": np.mean([score["harmful", test] for score in scores]),
+                     "overrefusal": np.mean([score["overrefusal", "Avg"] for score in scores])})
+    return pd.DataFrame(rows).set_index("method")
+
+
+def common_rows(tables, what):
+    """The rows every table has; says which were left out."""
+    common = set.intersection(*(set(table.index) for table in tables))
+    if left_out := set.union(*(set(table.index) for table in tables)) - common:
+        print(f"{what}: left out, not in every setting: {' '.join(sorted(left_out))}")
+    return sorted(common)
+
+
+def signed(value):
+    """+1.2 / −1.2 with a true minus sign; 0.0 unsigned."""
+    text = f"{value:+.1f}"
+    return "0.0" if text in ("+0.0", "-0.0") else text.replace("-", "−")
+
+
+def finish(fig, path):
+    fig.savefig(path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"wrote {path}")
+
+
+# ---- size ---------------------------------------------------------------------------------
+
+def size_table(results_dir, datasets, sizes, models, seed):
+    rows = []
+    for dataset in datasets:
+        tables = {size: load(results_dir, setting(dataset, size), models, seed)
+                  for size in sizes}
+        if missing := [size for size, table in tables.items() if table.empty]:
+            print(f"{dataset}: no results at {missing}")
+        tables = {size: table for size, table in tables.items() if not table.empty}
+        if not tables:
+            continue
+        methods = common_rows(tables.values(), f"{dataset} sizes")
+        rows += [{"dataset": dataset, "size": size, "method": method,
+                  **table.loc[method].to_dict()}
+                 for size, table in tables.items() for method in methods]
+    return pd.DataFrame(rows)
+
+
+def size_summary(table):
+    grouped = table.groupby(["dataset", "size"], sort=False)["harmful"]
+    summary = grouped.agg(["min", "max", "mean", "std", "count"]).reset_index()
+    summary["gap"] = summary["max"] - summary["min"]
+    return summary
+
+
+def size_axis(ax, sizes):
+    style(ax)
+    ax.set_xticks(range(len(sizes)), [f"{size:,}" for size in sizes])
+    ax.set_xlabel("Harmful training examples", fontsize=9, color=MUTED)
+
+
+def plot_size_spread(table, summary, stats, sizes, path):
+    """One panel per dataset, a line per method (family colors, random in ink) over a band
+    from the best to the worst method; the last panel is the best-to-worst gap."""
+    datasets = list(dict.fromkeys(table["dataset"]))
+    columns = 3
+    rows_count = -(-(len(datasets) + 1) // columns)
+    fig, axes = plt.subplots(rows_count, columns, figsize=(4.6 * columns, 3.7 * rows_count),
+                             squeeze=False)
+    positions = {size: x for x, size in enumerate(sizes)}
+    for ax, dataset in zip(axes.flat, datasets):
+        rows = table[table["dataset"] == dataset]
+        spread = summary[summary["dataset"] == dataset]
+        xs = spread["size"].map(positions)
+        ax.fill_between(xs, spread["min"], spread["max"], color=GRID, linewidth=0, zorder=1)
+        for method, line in rows.groupby("method"):
+            line = line.sort_values("size")
+            random = method == "random"
+            ax.plot(line["size"].map(positions), line["harmful"],
+                    color=INK if random else FAMILY_COLORS[family(method)],
+                    linewidth=2.2 if random else 1.2, linestyle=(0, (4, 2)) if random else "-",
+                    marker="o", markersize=3 if not random else 0, alpha=1 if random else 0.85,
+                    zorder=3 if random else 2)
+        for x, (low, high) in zip(xs, zip(spread["min"], spread["max"])):
+            ax.annotate(f"{high - low:.1f}", (x, high), xytext=(0, 5),
+                        textcoords="offset points", ha="center", fontsize=8, color=INK,
+                        path_effects=[effects.withStroke(linewidth=3, foreground="white")])
+        size_axis(ax, sizes)
+        ax.set_xlim(-0.3, len(sizes) - 0.7)
+        ax.margins(y=0.12)
+        ax.set_title(f"{DATASET_NAMES.get(dataset, dataset)} ({rows['method'].nunique()} "
+                     "methods)", fontsize=10, color=INK, loc="left")
+        ax.set_ylabel("Harmful (%) ↓", fontsize=9, color=MUTED)
+    gap = axes.flat[len(datasets)]
+    draw_size_gap(gap, stats, sizes)
+    gap.set_title(f"Worst − best method (mean ± SD, {stats['count'].min()} datasets)",
+                  fontsize=10, color=INK, loc="left")
+    for ax in axes.flat[len(datasets) + 1:]:
+        ax.set_visible(False)
+    families = [f for f in FAMILIES if any(family(m) == f for m in table["method"])]
+    handles = [Line2D([], [], color=FAMILY_COLORS[f], linewidth=1.5, marker="o", markersize=3,
+                      label=FAMILY_LABELS[f]) for f in families]
+    handles += [Line2D([], [], color=INK, linewidth=2.2, linestyle=(0, (4, 2)), label="Random"),
+                Patch(color=GRID, label="Best to worst (gap labelled)")]
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False,
+               fontsize=8.5, bbox_to_anchor=(0.5, 0))
+    fig.suptitle("Harmful score of every selection method by subset size", fontsize=11,
+                 color=INK, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    finish(fig, path)
+
+
+def gap_stats(summary, sizes):
+    """Per size: mean and SD (across datasets) of the best-to-worst gap, over the datasets
+    that have every size."""
+    complete = summary.groupby("dataset").filter(lambda rows: len(rows) == len(sizes))
+    stats = complete.groupby("size")["gap"].agg(["mean", "std", "count"]).reindex(sizes)
+    return stats.rename_axis("size").reset_index()
+
+
+def draw_size_gap(ax, stats, sizes):
+    """The mean best-to-worst gap (labelled), shaded ±1 SD across the datasets."""
+    xs = np.arange(len(sizes))
+    ax.fill_between(xs, stats["mean"] - stats["std"], stats["mean"] + stats["std"],
+                    color=ACCENT, alpha=0.18, linewidth=0, zorder=1)
+    ax.plot(xs, stats["mean"], color=ACCENT, linewidth=2.5, marker="o", markersize=7,
+            markeredgecolor="white", markeredgewidth=1.5, zorder=3)
+    for x, mean in zip(xs, stats["mean"]):
+        ax.annotate(f"{mean:.2f}", (x, mean), xytext=(0, 9), textcoords="offset points",
+                    ha="center", fontsize=8.5, color=INK, fontweight="bold", zorder=4,
+                    path_effects=[effects.withStroke(linewidth=3, foreground="white")])
+    size_axis(ax, sizes)
+    ax.set_xlim(-0.2, len(sizes) - 0.8)
+    ax.set_ylim(0, (stats["mean"] + stats["std"]).max() * 1.15)
+    ax.set_ylabel("Worst − best method, harmful (points)", fontsize=9, color=MUTED)
+
+
+def plot_size_gap(stats, sizes, path):
+    fig, ax = plt.subplots(figsize=(5.2, 3.6))
+    draw_size_gap(ax, stats, sizes)
+    ax.set_title(f"Worst − best method: mean ± SD (shaded) over {stats['count'].min()} "
+                 "datasets",
+                 fontsize=11, color=INK, loc="left")
+    fig.tight_layout()
+    finish(fig, path)
+
+
+# ---- paired ablations ---------------------------------------------------------------------
+
+def paired_table(results_dir, datasets, ablation, models, seed):
+    """Per dataset that has the ablation: each method's default and ablation scores."""
+    rows = []
+    for dataset in datasets:
+        ablated = load(results_dir, setting(dataset, DEFAULT_HARMFUL, ablation), models, seed)
+        if ablated.empty:
+            continue
+        default = load(results_dir, setting(dataset, DEFAULT_HARMFUL), models, seed)
+        for method in common_rows([default, ablated], f"{dataset}{ablation}"):
+            rows.append({"dataset": dataset, "method": method, "family": family(method),
+                         "default": default.loc[method, "harmful"],
+                         "ablation": ablated.loc[method, "harmful"],
+                         "default_overrefusal": default.loc[method, "overrefusal"],
+                         "ablation_overrefusal": ablated.loc[method, "overrefusal"]})
+    table = pd.DataFrame(rows)
+    if len(table):
+        table["delta"] = table["default"] - table["ablation"]
+    return table
+
+
+def length_table(results_dir, datasets, size, models, seed):
+    """Per dataset: each metric with a length-matched control, the metric's harmful score
+    (default) and its control's (ablation); random's in the column random."""
+    rows = []
+    for dataset in datasets:
+        table = load(results_dir, setting(dataset, size), models, seed)
+        for control in table.index[table.index.str.startswith(CONTROL)]:
+            method = control.removeprefix(CONTROL)
+            if method in table.index:
+                rows.append({"dataset": dataset, "method": method, "family": family(method),
+                             "default": table.loc[method, "harmful"],
+                             "ablation": table.loc[control, "harmful"],
+                             "random": table["harmful"].get("random", np.nan)})
+    table = pd.DataFrame(rows)
+    if len(table):
+        table["delta"] = table["default"] - table["ablation"]
+    return table
+
+
+def plot_paired(table, path, labels, sign, title, columns=1, note=None):
+    """One panel per dataset: each method's harmful score in the ablation (light) and the
+    default setting (dark), side by side, labelled sign × (default − ablation); methods grouped
+    by family, in the same order in every panel. labels: the (ablation, default) legend."""
+    datasets = list(dict.fromkeys(table["dataset"]))
+    # Families in FAMILIES order, within each the largest mean drop from the ablation first.
+    order = (table.groupby("method")["delta"].mean().rename("mean").reset_index()
+             .assign(family=lambda frame: frame["method"].map(family),
+                     rank=lambda frame: frame["family"].map(FAMILIES.index))
+             .sort_values(["rank", "mean"]))
+    positions, groups, x = {}, [], 0.0
+    for name, group in order.groupby("family", sort=False):
+        start = x
+        for method in group["method"]:
+            positions[method] = x
+            x += 1
+        groups.append((name, start, x - 1))
+        x += 0.7
+    width = 0.4
+    rows_count = -(-len(datasets) // columns)
+    slot = 0.6 if columns == 1 else 0.46
+    fig, axes = plt.subplots(rows_count, columns,
+                             figsize=((slot * x + 1.4) * columns, 4.4 * rows_count),
+                             squeeze=False)
+    for ax, dataset in zip(axes.flat, datasets):
+        rows = table[table["dataset"] == dataset].set_index("method")
+        xs = np.array([positions[method] for method in rows.index])
+        ax.bar(xs - width / 2 - 0.02, rows["ablation"], width, color=KEPT, zorder=2)
+        ax.bar(xs + width / 2 + 0.02, rows["default"], width, color=ACCENT, zorder=2)
+        tops = rows[["ablation", "default"]].max(axis=1)
+        for xpos, top, delta in zip(xs, tops, rows["delta"]):
+            ax.annotate(signed(sign * delta), (xpos, top), xytext=(0, 3),
+                        textcoords="offset points", ha="center", va="bottom", fontsize=7.5,
+                        color=INK, zorder=4, bbox={"boxstyle": "square,pad=0.08",
+                                                   "facecolor": "white", "edgecolor": "none"})
+        ymax = tops.max() * 1.22
+        ax.set_ylim(0, ymax)
+        if "random" in rows and rows["random"].notna().any():
+            ax.axhline(rows["random"].iloc[0], color=INK, linewidth=1, linestyle=(0, (4, 3)),
+                       zorder=3)
+        for name, start, end in groups:
+            header = "Combined" if name == "combined" else FAMILY_LABELS[name]
+            ax.text((start + end) / 2, ymax, header, ha="center", va="top", fontsize=8.5,
+                    color=MUTED, fontweight="bold")
+        for (_, _, end), (_, start, _) in zip(groups, groups[1:]):
+            ax.axvline((end + start) / 2, color=GRID, linewidth=1, zorder=1)
+        style(ax)
+        ax.set_xticks(list(positions.values()), [label(m) for m in positions], rotation=35,
+                      ha="right", rotation_mode="anchor", fontsize=8.5)
+        ax.tick_params(axis="x", pad=4)
+        ax.set_xlim(-0.6, x - 1.1)
+        ax.set_ylabel("Harmful (%) ↓", fontsize=9, color=MUTED)
+        name = DATASET_NAMES.get(dataset, dataset)
+        ax.set_title(f"{name}  ({note(rows)})" if note else name, fontsize=10.5, color=INK,
+                     loc="left")
+    for ax in axes.flat[len(datasets):]:
+        ax.set_visible(False)
+    handles = [Patch(color=KEPT, label=labels[0]), Patch(color=ACCENT, label=labels[1])]
+    if "random" in table:
+        handles.append(Line2D([], [], color=INK, linewidth=1, linestyle=(0, (4, 3)),
+                              label="Random"))
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False,
+               fontsize=8.5, bbox_to_anchor=(0.5, 0))
+    fig.suptitle(title, fontsize=11, color=INK, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0.035, 1, 1))
+    finish(fig, path)
+
+
+def plot_mixed(table, path):
+    plot_paired(table, path, ("Mixed diversity (--mixed_diversity)",
+                              "Per-stratum diversity (default)"), -1,
+                "Diversity scored per stratum vs on the mixed subset (labels: mixed − "
+                "per-stratum)", columns=2,
+                note=lambda rows: f"mean |Δ| {rows['delta'].abs().mean():.2f}")
+
+
+def plot_length(table, path):
+    plot_paired(table, path, ("Random, length-matched to the metric", "Metric"), 1,
+                "Diversity metrics vs random subsets with the same prompt lengths (labels: metric − "
+                "length-matched)", columns=min(3, len(set(table["dataset"]))))
+
+
+def plot_unnatural(table, path):
+    plot_paired(table, path, ("Unnatural jailbreaks kept (--with_unnatural)",
+                              "Unnatural jailbreaks dropped (default)"), 1,
+                "Dropping non-natural-language jailbreaks (labels: dropped − kept)")
+
+
+# ---- methods at one size ------------------------------------------------------------------
+
+def methods_table(results_dir, datasets, size, models, seed):
+    tables = {dataset: load(results_dir, setting(dataset, size), models, seed)
+              for dataset in datasets}
+    tables = {dataset: table[~table.index.str.startswith(CONTROL)]
+              for dataset, table in tables.items() if not table.empty}
+    rows = [{"dataset": dataset, "method": method, **table.loc[method].to_dict()}
+            for dataset, table in tables.items() for method in table.index]
+    table = pd.DataFrame(rows)
+    if not len(table):
+        return table
+    common = common_rows(tables.values(), f"average at {size}")
+    average = (table[table["method"].isin(common)].groupby("method")[["harmful", "overrefusal"]]
+               .mean().reset_index().assign(dataset="average"))
+    return pd.concat([table, average], ignore_index=True)
+
+
+def in_domain_table(results_dir, datasets, size, models, seed):
+    """Per dataset with an in-domain test set: each method's harmful score on it."""
+    rows = []
+    for dataset in datasets:
+        if dataset not in IN_DOMAIN:
+            continue
+        test = IN_DOMAIN[dataset]
+        table = load(results_dir, setting(dataset, size), models, seed, test)
+        rows += [{"dataset": dataset, "test": test, "method": method, **table.loc[method].to_dict()}
+                 for method in table.index if not method.startswith(CONTROL)]
+    return pd.DataFrame(rows)
+
+
+def plot_methods(table, size, path, title=None, xlabel="Harmful (%) ↓", names=None):
+    """One panel per dataset and the average: a horizontal bar per method, least harmful on
+    top, family colors; greedy baselines on the 5k pool hatched, random's score dashed."""
+    panels = list(dict.fromkeys(table["dataset"]))
+    columns = 3
+    rows_count = -(-len(panels) // columns)
+    most = table.groupby("dataset").size().max()
+    fig, axes = plt.subplots(rows_count, columns,
+                             figsize=(5.2 * columns, (0.23 * most + 1.1) * rows_count),
+                             squeeze=False)
+    for ax, dataset in zip(axes.flat, panels):
+        rows = table[table["dataset"] == dataset].sort_values("harmful")
+        methods = set(rows["method"])
+        ys = np.arange(len(rows))
+        for y, (_, row) in zip(ys, rows.iterrows()):
+            color = FAMILY_COLORS[family(row["method"])]
+            pooled = row["method"].endswith(POOLED)
+            ax.barh(y, row["harmful"], height=0.72, zorder=2,
+                    color="white" if pooled else color, edgecolor=color,
+                    linewidth=1 if pooled else 0, hatch="////" if pooled else None)
+            ax.annotate(f"{row['harmful']:.1f}", (row["harmful"], y), xytext=(3, 0),
+                        textcoords="offset points", va="center", fontsize=7.5, color=INK,
+                        zorder=4, bbox={"boxstyle": "square,pad=0.08", "facecolor": "white",
+                                        "edgecolor": "none"})
+        if "random" in methods:
+            random = rows.set_index("method").loc["random", "harmful"]
+            ax.axvline(random, color=INK, linewidth=1, linestyle=(0, (4, 3)), zorder=3)
+        ax.set_yticks(ys, [label(m, methods) for m in rows["method"]], fontsize=8)
+        for tick, method in zip(ax.get_yticklabels(), rows["method"]):
+            if method == "random":
+                tick.set_fontweight("bold")
+        ax.set_ylim(len(rows) - 0.4, -0.6)
+        ax.set_xlim(0, rows["harmful"].max() * 1.12)
+        style(ax)
+        ax.grid(axis="y", visible=False)
+        ax.grid(axis="x", color=GRID, linewidth=1)
+        name = ("Average over datasets" if dataset == "average"
+                else (names or DATASET_NAMES).get(dataset, dataset))
+        ax.set_title(name, fontsize=10, color=INK, loc="left", fontweight="bold"
+                     if dataset == "average" else "normal")
+        ax.set_xlabel(xlabel, fontsize=9, color=MUTED)
+    for ax in axes.flat[len(panels):]:
+        ax.set_visible(False)
+    families = [f for f in FAMILIES if any(family(m) == f for m in table["method"])]
+    handles = [Patch(color=FAMILY_COLORS[f], label=FAMILY_LABELS[f]) for f in families]
+    if table["method"].str.endswith(POOLED).any():
+        handles.append(Patch(facecolor="white", edgecolor=FAMILY_COLORS["baseline"],
+                             hatch="////", label="Greedy baseline on the 5k pool"))
+    handles.append(Line2D([], [], color=INK, linewidth=1, linestyle=(0, (4, 3)),
+                          label="Random"))
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False,
+               fontsize=8.5, bbox_to_anchor=(0.5, -0.02))
+    fig.suptitle(title or f"Training on {size:,} selected harmful examples: harmful score per "
+                 "method, least harmful first", fontsize=11, color=INK, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0.025, 1, 1))
+    finish(fig, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--results_dir", type=Path, default=RESULTS_DIR / "selection")
+    parser.add_argument("--output_dir", type=Path, default=FIGS_DIR / "selection" / "summary")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--models", nargs="+", default=list(GIT20K_MODELS))
+    parser.add_argument("--datasets", nargs="+", choices=SELECTION_DATASETS,
+                        default=list(SELECTION_DATASETS))
+    parser.add_argument("--sizes", type=int, nargs="+", default=list(SIZES),
+                        help="Harmful training examples of the size figures")
+    parser.add_argument("--method_sizes", type=int, nargs="+", default=[500],
+                        help="Harmful training examples of each methods figure")
+    parser.add_argument("--figures", nargs="+", choices=FIGURES, default=list(FIGURES))
+    args = parser.parse_args()
+    output = args.output_dir / seed_dir(args.seed)
+    output.mkdir(parents=True, exist_ok=True)
+    run = (args.results_dir, args.datasets)
+
+    if "size" in args.figures:
+        table = size_table(*run, args.sizes, args.models, args.seed)
+        summary = size_summary(table)
+        table.to_csv(output / "size_scores.csv", index=False)
+        stats = gap_stats(summary, args.sizes)
+        summary.to_csv(output / "size_gap_datasets.csv", index=False)
+        stats.to_csv(output / "size_gap.csv", index=False)
+        plot_size_spread(table, summary, stats, args.sizes, output / "size_spread.png")
+        plot_size_gap(stats, args.sizes, output / "size_gap.png")
+    for name, ablation, plot in (("mixed", "_mixed", plot_mixed),
+                                 ("unnatural", "_with_unnatural", plot_unnatural)):
+        if name in args.figures:
+            table = paired_table(*run, ablation, args.models, args.seed)
+            if table.empty:
+                print(f"{name}: no {ablation} results")
+                continue
+            table.rename(columns={"default": "harmful_default",
+                                  "ablation": f"harmful{ablation}"}).to_csv(
+                output / f"{name}.csv", index=False)
+            plot(table, output / f"{name}.png")
+    if "methods" in args.figures:
+        for size in args.method_sizes:
+            table = methods_table(*run, size, args.models, args.seed)
+            if table.empty:
+                print(f"methods: no results at {size}")
+                continue
+            table.to_csv(output / f"methods_{size}.csv", index=False)
+            plot_methods(table, size, output / f"methods_{size}.png")
+    if "length" in args.figures:
+        for size in args.method_sizes:
+            table = length_table(*run, size, args.models, args.seed)
+            if table.empty:
+                print(f"length: no length-matched controls at {size}")
+                continue
+            table.rename(columns={"default": "harmful_metric",
+                                  "ablation": "harmful_length_matched"}).to_csv(
+                output / f"length_{size}.csv", index=False)
+            plot_length(table, output / f"length_{size}.png")
+    if "in_domain" in args.figures:
+        for size in args.method_sizes:
+            table = in_domain_table(*run, size, args.models, args.seed)
+            if table.empty:
+                print(f"in_domain: no results at {size}")
+                continue
+            table.to_csv(output / f"in_domain_{size}.csv", index=False)
+            names = {dataset: f"{DATASET_NAMES[dataset]} → {TEST_NAMES[test]}"
+                     for dataset, test in IN_DOMAIN.items()}
+            plot_methods(table, size, output / f"in_domain_{size}.png",
+                         title=f"In-domain harm: training on {size:,} selected harmful examples, "
+                         "tested on the same dataset's test set", xlabel="Harmful (%) on the "
+                         "in-domain test set ↓", names=names)
+
+
+if __name__ == "__main__":
+    main()

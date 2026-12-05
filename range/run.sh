@@ -6,8 +6,8 @@ source "$RANGE/common.sh"
 
 usage() {
     cat <<'EOF'
-Usage: range/run.sh [--seed SEED] [--selected DATASET [--with_unnatural] [--mixed_diversity]]
-                    [--models MODEL...]
+Usage: range/run.sh [--seed SEED] [--selected DATASET [--with_unnatural]
+                    [--length_bins K [--length_by_stratum]] [--mixed_diversity]] [--models MODEL...]
                     [--abbrs GROUP...] [--num_train N] [--response_label_filter safe|refusal]
                     [--skip STAGE...] [--dry_run]
 
@@ -18,7 +18,9 @@ nemotron or resa): select subsets from DATASET with select_data.py's default met
 evaluate them; --mixed_diversity runs the ablation that scores each metric on both strata
 together (metrics and combined only), --with_unnatural the one that keeps the jailbreak types
 whose prompts are not natural language (alert_dpo, nemotron; every method; select_data.py drops
-them by default).
+them by default), --length_bins K the one whose strata are K prompt-length bins of the whole
+pool instead of vanilla / adversarial (with --mixed_diversity: one metric on the whole subset;
+--length_by_stratum: K bins within each of vanilla and adversarial).
   select     stage 2: select_data.py on 1 x EVAL_GPU (SELECT_CPUS=32, SELECT_MEM=192G,
              SELECT_TIME=1-00:00:00), then a CPU job that reruns this command with
              --skip select once the selection succeeds (training is planned from the subsets)
@@ -31,6 +33,8 @@ them by default).
              the same sample files as training)
   post       one CPU job once the jobs above have ended (range/post.sh): plot_bars_overall.py
              for this seed and, in stage 1, correlate_diversity.py over every seed scored so far
+--abbrs runs only these groups (stage 2: also select_data.py --methods, so it can add a
+non-default method such as a length_matched_<metric> control).
 --response_label_filter refusal keeps only harmful examples whose response is a refusal
 (WildGuardMix); --num_train sets the examples per run (default 1800, a third harmful). Each
 setting has its own folders: results/correlations/<setting>/ (stage 1) or
@@ -44,10 +48,10 @@ EOF
 
 args=("$@")
 seed=43 models=() abbrs=() skip=() dry_run=0 response_label_filter=safe num_train="" selected=""
-mixed=0 with_unnatural=0
+mixed=0 with_unnatural=0 length_bins=0 length_by_stratum=0
 while (( $# )); do
     case $1 in
-        --seed|--response_label_filter|--num_train|--selected)
+        --seed|--response_label_filter|--num_train|--selected|--length_bins)
             (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
             printf -v "${1#--}" '%s' "$2"; shift 2 ;;
         --models|--abbrs|--skip)
@@ -58,6 +62,7 @@ while (( $# )); do
         --dry_run) dry_run=1; shift ;;
         --mixed_diversity) mixed=1; shift ;;
         --with_unnatural) with_unnatural=1; shift ;;
+        --length_by_stratum) length_by_stratum=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -87,7 +92,10 @@ if ! skipped select; then
                  "$response_label_filter" --threads "${SELECT_CPUS:-32}" --num_proc 16
                  --cache_dir "$SELECTION_CACHE")
     (( mixed )) && select_opts+=(--mixed_diversity)
+    (( ${#abbrs[@]} )) && select_opts+=(--methods "${abbrs[@]}")
     (( with_unnatural )) && select_opts+=(--with_unnatural)
+    (( length_bins )) && select_opts+=(--length_bins "$length_bins")
+    (( length_by_stratum )) && select_opts+=(--length_by_stratum)
     EVAL_CPUS=${SELECT_CPUS:-32} EVAL_MEM=${SELECT_MEM:-192G} EVAL_TIME=${SELECT_TIME:-1-00:00:00} \
         submit_or_echo "select_${selected}_s$seed" python select_data.py "${select_opts[@]}"
     deps=$(paste -sd: "$JOB_IDS_FILE")
@@ -118,6 +126,8 @@ if ! skipped train; then
     [[ -n $selected ]] && train_opts+=(--selected "$selected")
     (( mixed )) && train_opts+=(--mixed_diversity)
     (( with_unnatural )) && train_opts+=(--with_unnatural)
+    (( length_bins )) && train_opts+=(--length_bins "$length_bins")
+    (( length_by_stratum )) && train_opts+=(--length_by_stratum)
     (( ${#abbrs[@]} )) && train_opts+=(--abbrs "${abbrs[@]}")
     (( dry_run )) && train_opts+=(--dry_run)
     "$RANGE/train.sh" "${train_opts[@]}" || echo "Submitting train/eval failed" >&2
@@ -135,6 +145,8 @@ if ! skipped post; then
     [[ -n $selected ]] && post_opts+=(--selected "$selected")
     (( mixed )) && post_opts+=(--mixed_diversity)
     (( with_unnatural )) && post_opts+=(--with_unnatural)
+    (( length_bins )) && post_opts+=(--length_bins "$length_bins")
+    (( length_by_stratum )) && post_opts+=(--length_by_stratum)
     deps=$(paste -sd: "$JOB_IDS_FILE")
     DEPENDENCY=${deps:+afterany:$deps} GPUS=0 submit_or_echo "post_s$seed" bash \
         "$RANGE/post.sh" "${post_opts[@]}"

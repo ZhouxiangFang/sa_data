@@ -19,6 +19,8 @@ Usage: range/train.sh [options] [-- align.py options]
   --selected DATASET     Stage 2: train on every subset select_data.py selected from DATASET
                          for the seed (--abbrs then names selection methods)
   --mixed_diversity      With --selected: the subsets of the mixed-diversity ablation
+  --length_bins K        With --selected: the subsets selected in K length strata
+  --length_by_stratum    With --length_bins: the bins within vanilla and adversarial
   --with_unnatural       With --selected: the subsets of the ablation keeping the unnatural
                          jailbreak types
   --eval                 Also evaluate each checkpoint once it is trained (DELETE_CKPTS=1 then
@@ -40,7 +42,7 @@ EOF
 }
 
 seed=43 models=() abbrs=() align_args=() response_label_filter=safe num_train="" selected=""
-mixed=0 with_unnatural=0
+mixed=0 with_unnatural=0 length_bins=0 length_by_stratum=0
 eval=0 eval_only=0 dry_run=0
 while (( $# )); do
     case $1 in
@@ -49,7 +51,7 @@ while (( $# )); do
             shift
             while (( $# )) && [[ $1 != --* ]]; do add_values "$list" "$1"; shift; done
             ;;
-        --seed|--num_train|--response_label_filter|--selected)
+        --seed|--num_train|--response_label_filter|--selected|--length_bins)
             (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
             printf -v "${1#--}" '%s' "$2"
             shift 2
@@ -57,6 +59,7 @@ while (( $# )); do
         --eval) eval=1; shift ;;
         --mixed_diversity) mixed=1; shift ;;
         --with_unnatural) with_unnatural=1; shift ;;
+        --length_by_stratum) length_by_stratum=1; shift ;;
         --eval_only) eval=1 eval_only=1; shift ;;
         --dry_run) dry_run=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -69,6 +72,8 @@ settings=(--seed "$seed" --num_train "$num_train" --response_label_filter "$resp
 [[ -n $selected ]] && settings+=(--selected "$selected")
 (( mixed )) && settings+=(--mixed_diversity)
 (( with_unnatural )) && settings+=(--with_unnatural)
+(( length_bins )) && settings+=(--length_bins "$length_bins")
+(( length_by_stratum )) && settings+=(--length_by_stratum)
 
 if (( EFFECTIVE_BATCH % (TRAIN_NGPUS * MICRO_BATCH) )); then
     echo "EFFECTIVE_BATCH=$EFFECTIVE_BATCH is not a multiple of" \

@@ -28,6 +28,8 @@ together (metrics and combined only).
              the same sample files as training)
   post       one CPU job once the jobs above have ended (nersc/post.sh): plot_bars_overall.py
              for this seed and, in stage 1, correlate_diversity.py over every seed scored so far
+--abbrs runs only these groups (stage 2: also select_data.py --methods, so it can add a
+non-default method such as a length_matched_<metric> control).
 --response_label_filter refusal keeps only harmful examples whose response is a refusal
 (WildGuardMix); --num_train sets the examples per run (default 1800, a third harmful). Each
 setting has its own folders: results/correlations/<setting>/ (stage 1) or
@@ -82,6 +84,7 @@ if ! skipped select; then
     select_opts=(--dataset "$selected" --seed "$seed" --size "$harmful" --response_label_filter
                  "$response_label_filter" --threads 32 --num_proc 16 --cache_dir "$SELECTION_CACHE")
     (( mixed )) && select_opts+=(--mixed_diversity)
+    (( ${#abbrs[@]} )) && select_opts+=(--methods "${abbrs[@]}")
     GPUS=4 TIME=${SELECT_TIME:-1-00:00:00} submit_or_echo "select_${selected}_s$seed" \
         python select_data.py "${select_opts[@]}"
     deps=$(paste -sd: "$JOB_IDS_FILE")

@@ -193,6 +193,64 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(set(sd.METRICS + tuple(sd.COMBINED) + sd.BASELINES)
                          - set(sd.DEFAULT_METHODS), {"qdit", "kcenter_greedy", "novelselect"})
 
+    def test_length_bins_are_equal_size_and_ordered_by_length(self):
+        lengths = np.random.default_rng(1).integers(1, 6, 103)  # many ties
+        bins = sd.length_bins(lengths, 5)
+        self.assertLessEqual(np.bincount(bins)[1:].max() - np.bincount(bins)[1:].min(), 1)
+        for low, high in zip(range(1, 5), range(2, 6)):
+            self.assertLessEqual(lengths[bins == low].max(), lengths[bins == high].min())
+        np.testing.assert_array_equal(bins, sd.length_bins(lengths, 5))  # fixed tie order
+        names = [f"length{i}" for i in range(1, 6)]
+        strata = sd.Strata([names[b - 1] for b in bins], names)
+        self.assertEqual(strata.names, names)
+        # Within vanilla and adversarial: equal-size bins of each on its own.
+        within = np.where(np.arange(103) < 60, "vanilla", "adversarial")
+        bins = sd.length_bins(lengths, 5, within)
+        for value, size in (("vanilla", 60), ("adversarial", 43)):
+            counts = np.bincount(bins[within == value])[1:]
+            self.assertEqual((counts.sum(), counts.max() - counts.min() <= 1), (size, True))
+
+    def test_length_strata_by_stratum_fill_each_bin_and_score_each_stratum_together(self):
+        features = FakeFeatures(100)
+        lengths = np.asarray([len(words) for words in features.words])
+        within = np.asarray(["vanilla"] * 70 + ["adversarial"] * 30)
+        bins = sd.length_bins(lengths, 2, within)
+        cells = [f"{stratum}_length{b}" for stratum, b in zip(within, bins)]
+        names = [f"{s}_length{b}" for s in ("vanilla", "adversarial") for b in (1, 2)]
+        strata = sd.Strata(cells, names, {name: name.rsplit("_", 1)[0] for name in names})
+        self.assertEqual(strata.groups, [[0, 1], [2, 3]])
+        initial = strata.initial(12, 43)
+        with mock.patch.object(sd, "greedy_select", wraps=sd.greedy_select) as spy:
+            selected, scores, orders = sd.select("lexical_distinct_2", features, initial, 30,
+                                                 strata, 43, 20, DEVICE)
+        self.assertEqual([len(call.args[2]) for call in spy.call_args_list], [2, 2])
+        self.assertEqual(len(set(selected)), 30)
+        self.assertEqual(np.bincount(strata.labels[selected], minlength=4).tolist(),
+                         strata.quotas(30).tolist())
+        self.assertEqual(sorted(row for row, order in zip(selected, orders) if not order),
+                         sorted(initial))
+
+    def test_length_matched_control_copies_the_reference_lengths_per_stratum(self):
+        features = mock.Mock(embeddings=lambda kind: self.x)
+        initial = self.strata.initial(12, 43)
+        reference, _, _ = sd.select("random", features, initial, 30, self.strata, 43, None,
+                                    DEVICE)
+        lengths = np.random.default_rng(0).integers(1, 8, 100)
+        selected, scores, orders = sd.length_matched_select(reference, lengths, initial,
+                                                            self.strata, 86)
+        self.assertEqual(sorted(row for row, order in zip(selected, orders) if not order),
+                         sorted(initial))
+        self.assertEqual(len(set(selected)), 30)
+        self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
+        for stratum in range(2):
+            added = lambda rows: sorted(lengths[row] for row in rows if row not in initial
+                                        and self.strata.labels[row] == stratum)
+            self.assertEqual(added(selected), added(reference))
+        self.assertEqual([score for score, order in zip(scores, orders) if order],
+                         [lengths[row] for row, order in zip(selected, orders) if order])
+        self.assertNotEqual(sorted(selected), sorted(reference))
+        self.assertFalse(set(sd.LENGTH_MATCHED) & set(sd.DEFAULT_METHODS))
+
     def test_baselines_fill_each_stratum_from_its_own_rows(self):
         features = mock.Mock(embeddings=lambda kind: self.x)
         initial = self.strata.initial(12, 43)
