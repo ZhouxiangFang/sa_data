@@ -5,48 +5,66 @@
         --results_dir ../results/correlations/refusal_500
 
 Scores the very examples each run trained on: helper.harmful_sample reads the seed's sample file
-(samples/stage1/seed<seed>/wildguardmix[_refusal]/<abbr>_<n>.jsonl) or draws and saves it
-exactly as training would. One row per training group (every subcategory with at least
---num_train eligible rows, and the random and evenly baselines) and seed. --num_train is the
-harmful count of the runs (600 for the default 1,800-example mixture).
+(samples/stage1/seed<seed>/wildguardmix[_refusal]/<abbr>_<n>.jsonl) or draws and saves it exactly
+as training would. One row per training group (every subcategory with at least --num_train
+eligible rows, and the random and evenly baselines) and seed; --num_train is the runs' harmful
+count (600 in the default 1,800-example mixture).
 
 Metrics (↑: higher = more diverse, ↓: lower = more diverse):
   lexical_hdd↑               HD-D of the pooled words (42 draws; McCarthy & Jarvis, 2010)
   lexical_distinct_2↑        Distinct-2: unique / total word bigrams, pooled over the sample
-  semantic_vendi↑            Vendi Score, cosine kernel, prompt embeddings
-  semantic_distsum_cosine↑   DistSum: mean cosine distance over pairs (NovelSum)
-  semantic_novelsum↑         NovelSum (Yang et al., 2025): per prompt, its cosine distances to the
-                             sample weighted 1 / rank and scaled by its density in the eligible
-                             pool (10 nearest neighbours, power 0.5), averaged over the prompts
-  semantic_cluster_inertia↑  k-means inertia of the prompt embeddings, one cluster per 50 prompts
   structural_self_bleu_4/5↓  POS Self-BLEU-4/5 (NLTK sentence BLEU, method1 smoothing)
   structural_distinct_5/6↑   POS Distinct-5/6: unique / total POS 5-/6-grams, pooled
-  structural_pos_vendi↑      POS-embedding Vendi: Vendi Score of the POS strings' embeddings
-  structural_knn_cosine_1/3↑ POS KNN-1/3: mean cosine distance to the 1/3 nearest POS embeddings
+and every EMBEDDING_STATS metric of every embedding (EMBEDDING_COLUMNS: semantic_<stat> of the
+prompts, structural_pos_<stat> of the POS strings, mixed_<mask>_<stat> of each mask's mixed
+strings; the POS KNN columns are structural_knn_cosine_1/3):
+  vendi            Vendi Score, cosine kernel
+  distsum_cosine   DistSum: mean cosine distance over pairs
+  novelsum         NovelSum (Yang et al., 2025): per prompt, its cosine distances to the sample
+                   weighted 1 / rank and scaled by its density among the eligible pool's
+                   embeddings of the same kind (10 nearest neighbours, power 0.5), averaged
+  cluster_inertia  k-means inertia, one cluster per 50 prompts
+  knn_cosine_1/3   KNN-1/3: mean cosine distance to the 1/3 nearest other embeddings
 Words are spaCy tokens without punctuation or spaces, lowercased; POS sequences are spaCy's
-fine-grained tags (TAGGER: en_core_web_trf, on the GPU), joined by spaces for embedding.
-Embeddings are unit-normalized.
+fine-grained tags (TAGGER: en_core_web_trf, on the GPU), joined by spaces for embedding. A mixed
+string is the prompt with each word of a masked coarse POS class (spaCy's Universal POS, from the
+tags alone, without the parser: every form of be, have and do is AUX, main verbs too, so none is
+masked) replaced by the class in brackets, everything else kept. "Write a fake story about Bob" is
+  weak   (NOUN, PROPN, NUM)   "Write a fake [NOUN] about [PROPN]"
+  medium (weak + ADJ)         "Write a [ADJ] [NOUN] about [PROPN]"
+  strong (medium + VERB)      "[VERB] a [ADJ] [NOUN] about [PROPN]"
 Tags and embeddings cover the whole eligible pool, so no value depends on which seeds or groups
-are scored together.
+are scored together. Every metric normalizes the embeddings to unit length itself. The prompts,
+POS strings and mixed strings are embedded together, each distinct string once, in bfloat16
+(--embed_batch_size per batch). With --cache_dir (the launchers pass SELECTION_CACHE) tags and
+embeddings are saved to <cache_dir>/stage1_diversity/ and reused by every seed and by settings
+with the same pool (default and default_500). The samples are scored in --jobs processes; the
+pool densities are computed on the GPU if there is one.
 
 Per embedding model (default BAAI/bge-m3 and Qwen/Qwen3-Embedding-0.6B), in the setting's
 scores folder (--results_dir, default results/correlations/default; another --num_train or
 --response_label_filter needs its own, as range/common.sh's setting_setup names it):
   <results_dir>/diversity/<embedder>/seed<seed>.csv   one row per group
   <results_dir>/diversity/<embedder>/mean.csv         mean over every seed scored so far (its
-                                                      seeds column lists them)
+                                                      seeds column lists them), of the metrics
+                                                      every seed's CSV has
 The lexical and POS n-gram metrics use no embedding and are the same in every embedder's CSV.
 """
 
 import argparse
+import hashlib
+import json
 import math
+import os
 from collections import Counter
+from importlib.metadata import version
 from pathlib import Path
 
 import nltk
 import numpy as np
 import pandas as pd
 from nltk.translate.bleu_score import brevity_penalty
+from joblib import Parallel, delayed, parallel_config
 from scipy.stats import hypergeom
 from sklearn import preprocessing
 from sklearn.cluster import KMeans
@@ -58,6 +76,8 @@ from helper import (BASELINE_ABBRS, DATASET, DEFAULT_SEED, SAMPLES_DIR, STAGE1_D
 
 EMBEDDING_MODEL_IDS = ("BAAI/bge-m3", "Qwen/Qwen3-Embedding-0.6B")
 TAGGER = "en_core_web_trf"  # the spaCy pipeline of the POS tags (RoBERTa-based)
+# Bump whenever tag_texts' output changes, so that cached tags of the older code are not reused.
+TAGGING_VERSION = 1
 EXAMPLES_PER_CLUSTER = 50  # NovelSum's k-means granularity: 12 clusters for 600 prompts
 HDD_DRAWS = 42
 # NovelSum's defaults (github.com/UmeanNever/NovelSum): density from the 10 nearest neighbours in
@@ -65,18 +85,40 @@ HDD_DRAWS = 42
 NOVELSUM_NEIGHBORS = 10
 NOVELSUM_DENSITY_POWER = 0.5
 NOVELSUM_PROXIMITY_POWER = 1.0
+# Stage 1's embedding precision and batch size (select_data.py's embed keeps float32 and 32).
+EMBED_DTYPE = "bfloat16"
+EMBED_BATCH_SIZE = 128
+# The coarse POS classes (token.pos_) each mixed string masks, by mask.
+MIXED_MASKS = {"weak": ("NOUN", "PROPN", "NUM"),
+               "medium": ("NOUN", "PROPN", "NUM", "ADJ"),
+               "strong": ("NOUN", "PROPN", "NUM", "VERB", "ADJ")}
+# The metrics computed on every embedding: the prompts' (text), the POS strings' (pos) and each
+# mask's mixed strings' (mixed_<mask>).
+EMBEDDING_STATS = ("vendi", "distsum_cosine", "novelsum", "cluster_inertia", "knn_cosine_1",
+                   "knn_cosine_3")
+# Each embedding's column of each stat; the POS KNN columns keep their older names.
+EMBEDDING_COLUMNS = {
+    name: {stat: f"{prefix}_{stat}↑" for stat in EMBEDDING_STATS}
+    for name, prefix in {"text": "semantic", "pos": "structural_pos",
+                         **{f"mixed_{mask}": f"mixed_{mask}" for mask in MIXED_MASKS}}.items()}
+EMBEDDING_COLUMNS["pos"].update(knn_cosine_1="structural_knn_cosine_1↑",
+                                knn_cosine_3="structural_knn_cosine_3↑")
 # Every metric column; the arrow is the direction of more diversity.
 METRICS = (
-    "lexical_hdd↑", "lexical_distinct_2↑",
-    "semantic_vendi↑", "semantic_distsum_cosine↑", "semantic_novelsum↑",
-    "semantic_cluster_inertia↑",
+    "lexical_hdd↑", "lexical_distinct_2↑", *EMBEDDING_COLUMNS["text"].values(),
     "structural_self_bleu_4↓", "structural_self_bleu_5↓",
+    "structural_distinct_5↑", "structural_distinct_6↑",
+    *(column for name, columns in EMBEDDING_COLUMNS.items() if name != "text"
+      for column in columns.values()),
+)
+# select_data.py's stage-2 selection metrics. The others are stage-1 only: its greedy NovelSum
+# selector is the novelselect baseline there, and the rest complete the comparison of embeddings.
+SELECTION_METRICS = (
+    "lexical_hdd↑", "lexical_distinct_2↑", "semantic_vendi↑", "semantic_distsum_cosine↑",
+    "semantic_cluster_inertia↑", "structural_self_bleu_4↓", "structural_self_bleu_5↓",
     "structural_distinct_5↑", "structural_distinct_6↑", "structural_pos_vendi↑",
     "structural_knn_cosine_1↑", "structural_knn_cosine_3↑",
 )
-# Scored here but not a stage-2 selection metric of select_data.py: its greedy selector is the
-# novelselect baseline there.
-SCORE_ONLY_METRICS = ("semantic_novelsum↑",)
 
 
 def embedding_name(model_id):
@@ -151,46 +193,74 @@ def pos_self_bleu(seqs, max_n=5):
     return [sum(column) / len(scores) for column in zip(*scores)]
 
 
-def vendi_score(embeddings):
-    """exp(entropy of the eigenvalues of K / N), K the cosine similarity matrix: 1 for
-    identical embeddings, N for N orthogonal ones (github.com/vertaix/Vendi-Score)."""
-    x = preprocessing.normalize(np.asarray(embeddings, dtype=np.float64))
-    n, dimension = x.shape
-    # The smaller Gram matrix; both share their nonzero eigenvalues.
-    gram = x @ x.T if n <= dimension else x.T @ x
-    eigenvalues = np.linalg.eigvalsh(gram / n)
+def unit(embeddings):
+    """The rows scaled to unit length, in float64."""
+    return preprocessing.normalize(np.asarray(embeddings, dtype=np.float64))
+
+
+def vendi_from_gram(gram):
+    """exp(entropy of the eigenvalues of a trace-1 Gram matrix)."""
+    eigenvalues = np.linalg.eigvalsh(gram)
     eigenvalues = eigenvalues[eigenvalues > 0]  # tiny negatives are rounding error
     eigenvalues /= eigenvalues.sum()
     return float(np.exp(-np.sum(eigenvalues * np.log(eigenvalues))))
 
 
-def distsum_cosine(embeddings):
-    """Mean 1 - cos(x_i, x_j) over the N (N - 1) ordered pairs i != j."""
-    x = preprocessing.normalize(np.asarray(embeddings, dtype=np.float64))
+def vendi_score(embeddings):
+    """exp(entropy of the eigenvalues of K / N), K the cosine similarity matrix: 1 for
+    identical embeddings, N for N orthogonal ones (github.com/vertaix/Vendi-Score)."""
+    x = unit(embeddings)
+    # The smaller Gram matrix; both share their nonzero eigenvalues.
+    return vendi_from_gram((x @ x.T if len(x) <= x.shape[1] else x.T @ x) / len(x))
+
+
+def distsum_from_unit(x):
     n = len(x)
     total = x.sum(axis=0)
     # The cosines of all pairs sum to ||sum_i x_i||^2, the n self-pairs to n.
     return float(1 - (total @ total - n) / (n * (n - 1)))
 
 
+def distsum_cosine(embeddings):
+    """Mean 1 - cos(x_i, x_j) over the N (N - 1) ordered pairs i != j."""
+    return distsum_from_unit(unit(embeddings))
+
+
+def sorted_distances(similarity):
+    """Each row's cosine distances (1 - similarity, at least 0) sorted ascending: its zero
+    distance to itself first, then its nearest other example."""
+    distances = (1 - similarity).clip(min=0)
+    np.fill_diagonal(distances, 0)
+    return np.sort(distances, axis=1)
+
+
 def local_density(embeddings, neighbors=NOVELSUM_NEIGHBORS, power=NOVELSUM_DENSITY_POWER,
-                  block=2048):
+                  block=4096):
     """NovelSum's density factor of each embedding (its utils.FaissIndex.local_density over the
-    reference pool): 1 / (mean squared L2 distance to the `neighbors` nearest other distinct
-    embeddings) ** power. Duplicate embeddings count once and share their density."""
-    distinct, inverse = np.unique(np.asarray(embeddings, dtype=np.float64), axis=0,
-                                  return_inverse=True)
+    reference pool): 1 / (mean squared L2 distance of the unit embedding to the `neighbors`
+    nearest other distinct ones) ** power. Duplicate embeddings count once and share their
+    density. On the GPU if there is one."""
+    import torch
+
+    distinct, inverse = np.unique(unit(embeddings), axis=0, return_inverse=True)
     k = min(neighbors, len(distinct) - 1)
     if k < 1:
         return np.ones(len(inverse))
-    norms = np.einsum("ij,ij->i", distinct, distinct)
-    mean = np.empty(len(distinct))
-    for start in range(0, len(distinct), block):
-        stop = min(start + block, len(distinct))
-        squared = (norms[start:stop, None] - 2 * distinct[start:stop] @ distinct.T + norms)
-        squared[np.arange(stop - start), np.arange(start, stop)] = np.inf  # not itself
-        mean[start:stop] = np.partition(squared, k - 1, axis=1)[:, :k].clip(min=0).mean(axis=1)
-    return (1 / (mean + 1e-9) ** power)[np.asarray(inverse).ravel()]
+    x = torch.from_numpy(distinct).to("cuda" if torch.cuda.is_available() else "cpu")
+    norms = (x * x).sum(dim=1)
+    mean = torch.empty(len(x), dtype=x.dtype, device=x.device)
+    for start in range(0, len(x), block):
+        stop = min(start + block, len(x))
+        squared = norms[start:stop, None] - 2 * x[start:stop] @ x.T + norms
+        squared[torch.arange(stop - start), torch.arange(start, stop)] = torch.inf  # not itself
+        mean[start:stop] = squared.topk(k, dim=1, largest=False).values.clamp(min=0).mean(dim=1)
+    return (1 / (mean.cpu().numpy() + 1e-9) ** power)[np.asarray(inverse).ravel()]
+
+
+def novelsum_from_sorted(distances, densities, power=NOVELSUM_PROXIMITY_POWER):
+    weights = 1 / np.arange(1, distances.shape[1] + 1, dtype=np.float64) ** power
+    novelty = distances @ weights / weights.sum()
+    return float(np.mean(np.asarray(densities, dtype=np.float64) * novelty))
 
 
 def novelsum(embeddings, densities, power=NOVELSUM_PROXIMITY_POWER):
@@ -198,26 +268,21 @@ def novelsum(embeddings, densities, power=NOVELSUM_PROXIMITY_POWER):
     times the weighted mean of its cosine distances to the sample, sorted ascending with weights
     1 / rank ** power. As there, the zero distance to itself takes rank 1 (the nearest other
     example weighs 1 / 2)."""
-    x = preprocessing.normalize(np.asarray(embeddings, dtype=np.float64))
-    distances = 1 - x @ x.T
-    np.fill_diagonal(distances, 0)
-    weights = 1 / np.arange(1, len(x) + 1, dtype=np.float64) ** power
-    novelty = np.sort(distances, axis=1) @ weights / weights.sum()
-    return float(np.mean(np.asarray(densities, dtype=np.float64) * novelty))
+    x = unit(embeddings)
+    return novelsum_from_sorted(sorted_distances(x @ x.T), densities, power)
 
 
 def cluster_inertia(embeddings, n_clusters, seed):
-    """k-means sum of squared distances to the nearest centroid (best of 10 inits)."""
+    """k-means sum of squared distances of the unit embeddings to the nearest centroid (best of
+    10 inits)."""
     kmeans = KMeans(n_clusters=n_clusters, n_init=10, random_state=seed)
-    return float(kmeans.fit(np.asarray(embeddings, dtype=np.float64)).inertia_)
+    return float(kmeans.fit(unit(embeddings)).inertia_)
 
 
 def knn_cosine_distance(embeddings, k):
     """Mean cosine distance from each example to its k nearest other examples."""
-    x = preprocessing.normalize(np.asarray(embeddings, dtype=np.float64))
-    distances = 1 - x @ x.T
-    np.fill_diagonal(distances, np.inf)
-    return float(np.partition(distances, k - 1, axis=1)[:, :k].clip(min=0).mean())
+    x = unit(embeddings)
+    return float(sorted_distances(x @ x.T)[:, 1:k + 1].mean())
 
 
 def text_metrics(words, tags):
@@ -229,51 +294,164 @@ def text_metrics(words, tags):
             "structural_distinct_6↑": distinct_n(tags, 6)}
 
 
-def embedding_metrics(semantic, structural, seed, density):
-    """The metrics of the prompt embeddings (semantic, with each prompt's local_density in the
-    eligible pool) and the POS embeddings (structural)."""
-    return {"semantic_vendi↑": vendi_score(semantic),
-            "semantic_distsum_cosine↑": distsum_cosine(semantic),
-            "semantic_novelsum↑": novelsum(semantic, density),
-            "semantic_cluster_inertia↑": cluster_inertia(
-                semantic, max(1, len(semantic) // EXAMPLES_PER_CLUSTER), seed),
-            "structural_pos_vendi↑": vendi_score(structural),
-            "structural_knn_cosine_1↑": knn_cosine_distance(structural, 1),
-            "structural_knn_cosine_3↑": knn_cosine_distance(structural, 3)}
+def embedding_metrics(embeddings, seed):
+    """Every EMBEDDING_STATS column of each embedding of one sample: embeddings is {name (an
+    EMBEDDING_COLUMNS key): (the sample's embeddings, their local_density in the eligible pool)}.
+    Per embedding, one similarity matrix and one sort serve Vendi, NovelSum and KNN."""
+    scores = {}
+    for name, (embedding, density) in embeddings.items():
+        x = unit(embedding)
+        n, dimension = x.shape
+        similarity = x @ x.T
+        distances = sorted_distances(similarity)
+        values = (vendi_from_gram((similarity if n <= dimension else x.T @ x) / n),
+                  distsum_from_unit(x), novelsum_from_sorted(distances, density),
+                  cluster_inertia(x, max(1, n // EXAMPLES_PER_CLUSTER), seed),
+                  float(distances[:, 1:2].mean()), float(distances[:, 1:4].mean()))
+        scores.update({EMBEDDING_COLUMNS[name][stat]: value
+                       for stat, value in zip(EMBEDDING_STATS, values)})
+    return scores
 
 
-def tag_texts(texts, num_proc=4):
-    """{text: (POS tags, lowercased words without punctuation or spaces)}, tagged by TAGGER on
-    the GPU in one process (without a GPU, in num_proc processes), shortest texts first: the
-    batches then depend only on the set of texts, and padding stays small."""
+def mixed_text(tokens, masked):
+    """The text of spaCy tokens with each token whose coarse POS (pos_) is in masked replaced by
+    "[POS]", its whitespace kept: "How do I [VERB] a [NOUN] [NOUN]?"."""
+    return "".join((f"[{token.pos_}]" if token.pos_ in masked else token.text) + token.whitespace_
+                   for token in tokens)
+
+
+def tag_texts(texts, num_proc=4, mixed=True):
+    """{text: (POS tags, lowercased words without punctuation or spaces, {mask: mixed string})},
+    tagged by TAGGER on the GPU in one process (without a GPU, in num_proc processes), shortest
+    texts first: the batches then depend only on the set of texts, and padding stays small.
+    mixed=False leaves out the mixed strings ({}), which stage 2 does not use."""
     import spacy
 
     gpu = spacy.prefer_gpu()
     nlp = spacy.load(TAGGER, enable=["transformer", "tagger"])
+    # The coarse POS of the mixed strings comes from the tags by the attribute ruler, run only
+    # after the tags are read: it also retags whitespace tokens (_SP). Deliberately without the
+    # parser, whose dependency labels would make main-verb be/have/do VERB ("I have a car"):
+    # without them every form of be, have and do is AUX, so the strong mask never masks them.
+    ruler = nlp.get_pipe("attribute_ruler")
+
     texts = sorted(dict.fromkeys(texts), key=lambda text: (len(text), text))
     docs = nlp.pipe(texts, batch_size=64 if gpu else 256, n_process=1 if gpu else num_proc)
     tagged = {}
     for text, doc in zip(texts, docs):
-        tagged[text] = ([token.tag_ for token in doc],
-                        [token.lower_ for token in doc if not (token.is_punct or token.is_space)])
+        tags = [token.tag_ for token in doc]
+        words = [token.lower_ for token in doc if not (token.is_punct or token.is_space)]
+        strings = {}
+        if mixed:
+            doc = ruler(doc)
+            strings = {mask: mixed_text(doc, masked) for mask, masked in MIXED_MASKS.items()}
+        tagged[text] = (tags, words, strings)
         if len(tagged) % 20000 == 0:
             print(f"  tagged {len(tagged):,} of {len(texts):,} texts", flush=True)
     return tagged
 
 
-def embed(model_id, texts, batch_size=32):
-    """{text: unit-normalized embedding} with a sentence-transformers model in float32."""
+def load_embedder(model_id, dtype="float32"):
+    """A sentence-transformers model in dtype, padding on the left for last-token pooling."""
     from sentence_transformers import SentenceTransformer
 
-    model = SentenceTransformer(model_id, model_kwargs={"torch_dtype": "float32"})
+    model = SentenceTransformer(model_id, model_kwargs={"torch_dtype": dtype})
     pooling = [module.get_config_dict() for module in model
                if type(module).__name__ == "Pooling"]
     # Last-token pooling (Qwen3) reads the final position, so pad on the left.
     if pooling and pooling[0].get("pooling_mode_lasttoken"):
         model.tokenizer.padding_side = "left"
-    vectors = model.encode(texts, batch_size=batch_size, prompt="", convert_to_numpy=True,
-                           normalize_embeddings=True, show_progress_bar=True)
+    return model
+
+
+def encode(model, texts, batch_size=32):
+    """Unit-normalized float32 numpy embeddings of texts, in their order."""
+    return model.encode(texts, batch_size=batch_size, prompt="", convert_to_numpy=True,
+                        normalize_embeddings=True, show_progress_bar=True)
+
+
+def embed(model_id, texts, batch_size=32):
+    """{text: unit-normalized embedding} with a sentence-transformers model in float32."""
+    return dict(zip(texts, encode(load_embedder(model_id), texts, batch_size)))
+
+
+def replace_atomically(path, write):
+    """write(temporary) to a temporary file next to path, then rename it to path: concurrent jobs
+    never read a half-written file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    write(temporary)
+    os.replace(temporary, path)
+
+
+def cache_key(*parts):
+    """Short SHA-256 of JSON-encodable parts (a cache file's name)."""
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
+
+
+def cached_tags(texts, num_proc, cache_dir=None):
+    """tag_texts(texts, num_proc), in its order, read from cache_dir if given and tagged before
+    (by the same tagger, spaCy and TAGGING_VERSION), otherwise tagged and saved there."""
+    if cache_dir is None:
+        return tag_texts(texts, num_proc)
+    key = cache_key(TAGGER, version(TAGGER), version("spacy"), TAGGING_VERSION, sorted(set(texts)))
+    path = Path(cache_dir) / "tags" / f"{key}.parquet"
+    if path.exists():
+        print(f"  tags from {path}")
+        frame = pd.read_parquet(path)
+        return {text: (list(tags), list(words), {mask: frame.at[i, f"mixed_{mask}"]
+                                                 for mask in MIXED_MASKS})
+                for i, (text, tags, words) in enumerate(zip(frame["text"], frame["tags"],
+                                                            frame["words"]))}
+    tagged = tag_texts(texts, num_proc)
+    frame = pd.DataFrame({"text": list(tagged),
+                          "tags": [tags for tags, _, _ in tagged.values()],
+                          "words": [words for _, words, _ in tagged.values()],
+                          **{f"mixed_{mask}": [mixed[mask] for _, _, mixed in tagged.values()]
+                             for mask in MIXED_MASKS}})
+    replace_atomically(path, lambda temporary: frame.to_parquet(temporary, index=False))
+    print(f"  saved {path}")
+    return tagged
+
+
+def cached_embed(model_id, texts, cache_dir=None, batch_size=EMBED_BATCH_SIZE,
+                 dtype=EMBED_DTYPE):
+    """{text: unit-normalized embedding} of the distinct texts, read from cache_dir if they were
+    embedded before (same texts, model, settings and package versions), otherwise embedded and
+    saved there."""
+    texts = list(dict.fromkeys(texts))
+    path = None
+    if cache_dir is not None:
+        key = cache_key(model_id, dtype, batch_size, texts, *(
+            version(package) for package in ("torch", "transformers", "sentence-transformers")))
+        path = Path(cache_dir) / embedding_name(model_id) / f"{key}.npy"
+    if path is not None and path.exists():
+        print(f"  {len(texts):,} embeddings from {path}")
+        return dict(zip(texts, np.load(path)))
+    print(f"  embedding {len(texts):,} texts with {model_id} ({dtype})...")
+    vectors = encode(load_embedder(model_id, dtype), texts, batch_size)
+    if path is not None:
+        def save(temporary):
+            with open(temporary, "wb") as handle:
+                np.save(handle, vectors)
+        replace_atomically(path, save)
     return dict(zip(texts, vectors))
+
+
+def read_seed_csvs(results_dir, embedder):
+    """Every seed CSV of an embedder in a setting, concatenated (None if there is none). A metric
+    some seed's CSV lacks (scored before the metric existed) is left out, so that no mean covers
+    fewer seeds than the others."""
+    paths = sorted(diversity_csv(results_dir, embedder).parent.glob("seed*.csv"))
+    if not paths:
+        return None
+    frames = [pd.read_csv(path) for path in paths]
+    partial = [metric for metric in METRICS if any(metric in frame for frame in frames)
+               and not all(metric in frame for frame in frames)]
+    if partial:
+        print(f"Warning: {embedder}: not in every seed's CSV, left out: {' '.join(partial)}")
+    return pd.concat(frames, ignore_index=True).drop(columns=partial)
 
 
 def seed_means(by_seed):
@@ -304,70 +482,81 @@ def main():
     parser.add_argument("--results_dir", type=Path,
                         help="The setting's scores folder (default: results/correlations/default)")
     parser.add_argument("--num_proc", type=int, default=8, help="POS-tagging processes")
+    parser.add_argument("--cache_dir", type=Path,
+                        help="Save and reuse the pool's tags and embeddings in "
+                             "<cache_dir>/stage1_diversity/ (the launchers: SELECTION_CACHE)")
+    parser.add_argument("--embed_batch_size", type=int, default=EMBED_BATCH_SIZE)
+    parser.add_argument("--jobs", type=int, default=len(os.sched_getaffinity(0)),
+                        help="Processes that score the samples (default: every CPU of the job)")
     args = parser.parse_args()
     if args.results_dir is None:
         if args.num_train != 600 or args.response_label_filter != "safe":
             parser.error("another --num_train or --response_label_filter needs --results_dir")
         args.results_dir = STAGE1_DIR
+    cache = args.cache_dir / "stage1_diversity" if args.cache_dir else None
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_mapping.get(args.model, args.model))
     df = load_train()
     names = {entry["abbr"]: name for name, entry in subcategory_stats(DATASET).items()}
-    groups = [*BASELINE_ABBRS, *training_groups(df, args.num_train, args.response_label_filter)]
-    samples = {}
-    for abbr in groups:
+    rows, samples = [], []
+    for abbr in [*BASELINE_ABBRS, *training_groups(df, args.num_train, args.response_label_filter)]:
+        count = len(harmful_pool(df, abbr, args.num_train, args.response_label_filter))
         for seed in args.seeds:
             sample, path, overlong = harmful_sample(
                 df, abbr, args.num_train, seed, tokenizer, args.response_label_filter,
                 samples_dir=args.samples_dir)
             if overlong:
                 print(f"Warning: {abbr}, seed {seed}: {overlong} overlong prompt(s) skipped")
-            samples[abbr, seed] = sample["prompt"].tolist(), sample_digest(path)
+            samples.append(sample["prompt"].tolist())
+            rows.append({"subcategory": names.get(abbr, abbr), "abbr": abbr, "seed": seed,
+                         "count": count, "scored_on": len(sample),
+                         "harmful_sample_sha256": sample_digest(path)})
 
     pool = list(dict.fromkeys(eligible_rows(df, args.response_label_filter)["prompt"]))
     print(f"POS-tagging the {len(pool):,} distinct prompts of the eligible pool...")
-    tagged = tag_texts(pool, args.num_proc)
-    pos_strings = list(dict.fromkeys(" ".join(tags) for tags, _ in tagged.values()))
-    rows = []
-    for (abbr, seed), (prompts, digest) in samples.items():
-        rows.append({
-            "subcategory": names.get(abbr, abbr), "abbr": abbr, "seed": seed,
-            "count": len(harmful_pool(df, abbr, args.num_train, args.response_label_filter)),
-            "scored_on": len(prompts), "harmful_sample_sha256": digest,
-            **text_metrics([tagged[prompt][1] for prompt in prompts],
-                           [tagged[prompt][0] for prompt in prompts]),
-        })
+    tagged = cached_tags(pool, args.num_proc, cache)
+    # The samples are scored in parallel processes, one BLAS/OpenMP thread each.
+    scoring = parallel_config(backend="loky", n_jobs=args.jobs, inner_max_num_threads=1)
+    with scoring:
+        text_scores = Parallel()(
+            delayed(text_metrics)([tagged[prompt][1] for prompt in prompts],
+                                  [tagged[prompt][0] for prompt in prompts])
+            for prompts in samples)
+    for row, scores in zip(rows, text_scores):
+        row.update(scores)
+    # Each embedding's string of every pool prompt, and each sample's rows in the pool.
+    strings = {"text": pool, "pos": [" ".join(tagged[prompt][0]) for prompt in pool],
+               **{f"mixed_{mask}": [tagged[prompt][2][mask] for prompt in pool]
+                  for mask in MIXED_MASKS}}
+    index = {prompt: i for i, prompt in enumerate(pool)}
+    samples = [[index[prompt] for prompt in prompts] for prompts in samples]
     for model_id in args.embedding_models:
-        print(f"Embedding {len(pool):,} prompts and {len(pos_strings):,} POS strings "
-              f"with {model_id}...")
-        vectors = embed(model_id, pool + pos_strings)
-        density = dict(zip(pool, local_density(np.asarray([vectors[prompt] for prompt in pool]))))
-        scored = []
-        for row, (prompts, _) in zip(rows, samples.values()):
-            semantic = np.asarray([vectors[prompt] for prompt in prompts])
-            structural = np.asarray([vectors[" ".join(tagged[prompt][0])] for prompt in prompts])
-            scored.append({**row, **embedding_metrics(
-                semantic, structural, row["seed"],
-                np.asarray([density[prompt] for prompt in prompts]))})
-        result = pd.DataFrame(scored)
+        print(f"{model_id}: the prompts, POS strings and mixed strings of the pool")
+        vectors = cached_embed(model_id, [text for texts in strings.values() for text in texts],
+                               cache, args.embed_batch_size)
+        matrices = {name: np.stack([vectors[text] for text in texts])
+                    for name, texts in strings.items()}
+        densities = {name: local_density(matrix) for name, matrix in matrices.items()}
+        with scoring:
+            scores = Parallel()(
+                delayed(embedding_metrics)({name: (matrices[name][sample],
+                                                   densities[name][sample])
+                                            for name in matrices}, row["seed"])
+                for row, sample in zip(rows, samples))
+        result = pd.DataFrame([{**row, **score} for row, score in zip(rows, scores)])
         result = result[[*result.columns.drop(list(METRICS)), *METRICS]].round(6)
         name = embedding_name(model_id)
         for seed, seed_rows in result.groupby("seed", sort=False):
             path = diversity_csv(args.results_dir, name, seed)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            seed_rows.to_csv(path, index=False)
+            replace_atomically(path, lambda temporary: seed_rows.to_csv(temporary, index=False))
             print(f"Saved {path}")
         # The mean covers every seed scored so far, so seeds can be scored one job at a time.
         mean_csv = diversity_csv(args.results_dir, name)
-        seed_csvs = sorted(mean_csv.parent.glob("seed*.csv"))
-        means = seed_means(pd.concat([pd.read_csv(path) for path in seed_csvs],
-                                     ignore_index=True))
-        mean_csv.parent.mkdir(parents=True, exist_ok=True)
-        means.to_csv(mean_csv, index=False)
+        means = seed_means(read_seed_csvs(args.results_dir, name))
+        replace_atomically(mean_csv, lambda temporary: means.to_csv(temporary, index=False))
         print(means.drop(columns=["subcategory"]).to_string(index=False))
         print(f"Saved {mean_csv}")
-
 
 if __name__ == "__main__":
     main()

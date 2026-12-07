@@ -10,15 +10,21 @@ models' harmful Avg score, mean over seeds; whiskers: SD across seeds. A grey ba
 gives the untrained starting models' (git20k, from --baseline_dir) average, for reference.
 
 Then one chart of each diversity metric's correlation with the harmful score, safe responses on
-top and refusal below, grouped into lexical, semantic and structural metrics (within each, the
-strongest correlation averaged over the two filters first), with the Qwen3-Embedding-0.6B
-embeddings (--embedder; stage 2's embedder). As in correlate_diversity.py's correlations.png:
-the average model, per seed (Pearson + Spearman) / 2 across that setting's correlation groups
-(the subcategories, random and evenly), mean over seeds, whiskers ±1 SD. Negative: more diverse
-training data, less harmful model.
+top and refusal below, grouped into lexical, semantic, structural and mixed metrics (within
+each, the strongest correlation averaged over the two filters first), with the
+Qwen3-Embedding-0.6B embeddings (--embedder; stage 2's embedder). As in correlate_diversity.py's
+correlations.png: the average model, per seed (Pearson + Spearman) / 2 across that setting's
+correlation groups (the subcategories, random and evenly), mean over the --seeds, whiskers ±1 SD.
+Negative: more diverse training data, less harmful model. The average model is over the models
+correlate_diversity.py was run with (correlations.csv), which the caption names.
+
+Then the same correlations arranged by metric (embeddings.png): for each metric computed on
+embeddings (Vendi, DistSum, NovelSum, cluster inertia, KNN-1, KNN-3), one bar per embedding (text,
+POS, mixed-weak, mixed-medium, mixed-strong), safe on top and refusal below.
 
 Writes to figs/correlations/summary_500/: harmful_safe.png, harmful_refusal.png,
-correlations.png, and harmful.csv and correlations.csv with every plotted number.
+correlations.png, embeddings.png, and harmful.csv, correlations.csv and embeddings.csv with every
+plotted number.
 """
 
 import argparse
@@ -34,8 +40,9 @@ from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
 
-from correlate_diversity import (EMBEDDERS, GRID, GROUP_COLORS, INK, LABELS, METRICS, MUTED,
-                                 SLOTS, style)
+from calculate_diversity import EMBEDDING_COLUMNS, EMBEDDING_STATS
+from correlate_diversity import (EMBEDDING_LABELS, GRID, GROUP_COLORS, INK, LABELS, METRICS,
+                                 MUTED, SLOTS, STAT_LABELS, embedder_label, style)
 from eval import read_scores, result_paths, run_csv
 from helper import (BASELINE_ABBRS, BASELINES_DIR, FIGS_DIR, GIT20K_MODELS, RESULTS_DIR,
                     WHOLE_POOL_BASELINES)
@@ -43,13 +50,18 @@ from plot_bars_overall import trained_groups
 
 SETTINGS = {"safe": "default_500", "refusal": "refusal_500"}
 SEEDS = (43, 86, 129)
-FAMILIES = ("lexical", "semantic", "structural")
+FAMILIES = ("lexical", "semantic", "structural", "mixed")
 # Bar colors: subcategories, baselines from the training subcategories, from the whole pool.
 KIND_COLORS = {"subcategory": SLOTS[0], "filtered": SLOTS[1], "whole": SLOTS[2]}
 KIND_LABELS = {"subcategory": "Subcategory",
                "filtered": "random / evenly from the training subcategories",
                "whole": "random_all / evenly_all from the whole pool"}
 UNTRAINED, UNTRAINED_COLOR = "git20k (untrained)", "#9aa0a6"
+# One color per embedding: text and POS in their metric families' colors (semantic, structural),
+# then the next reference-palette slots in order for the masks (validated: light mode, adjacent).
+EMBEDDING_COLORS = {"text": GROUP_COLORS["semantic"], "pos": GROUP_COLORS["structural"],
+                    "mixed_weak": "#f2a600", "mixed_medium": "#ee7fac",
+                    "mixed_strong": "#008a17"}
 MODEL_NAMES = {"llama3.1": "Llama-3.1", "mistral": "Mistral", "olmo2": "OLMo-2",
                "qwen2.5": "Qwen2.5"}
 
@@ -122,66 +134,126 @@ def plot_harmful(table, untrained, title, subtitle, ylim, path):
     print(f"Saved {path}")
 
 
-def load_correlations(results_dir):
-    """Average model: per embedder, metric and seed, (Pearson + Spearman) / 2."""
+def load_correlations(results_dir, embedder, seeds):
+    """(Average model, one embedder, the given seeds: per metric and seed, (Pearson + Spearman)
+    / 2; the most correlation groups; the models the Average is over)."""
     table = pd.read_csv(results_dir / "correlations.csv", dtype={"seed": str})
-    table = table[(table["model"] == "Average") & (table["seed"] != "mean")]
-    n_groups = table["n_groups"].unique()
-    return (table.groupby(["embedder", "metric", "seed"])["coefficient"].mean()
-            .unstack("seed")), int(n_groups.max())
+    table = table[table["embedder"] == embedder]
+    models = sorted(set(table["model"]) - {"Average"})
+    missing = sorted(set(map(str, seeds)) - set(table["seed"]), key=int)
+    if missing:
+        print(f"Warning: {results_dir / 'correlations.csv'} has no seed {', '.join(missing)}")
+    table = table[(table["model"] == "Average") & table["seed"].isin(list(map(str, seeds)))]
+    values = table.groupby(["metric", "seed"])["coefficient"].mean().unstack("seed").astype(float)
+    return (values[sorted(values.columns, key=int)],  # 43, 86, 129, not as strings
+            int(table["n_groups"].max()), models)
 
 
-def plot_correlations(values, embedder, title, path):
-    """values: index (setting, embedder, metric), columns: the seeds. One panel per setting
-    (safe on top), one bar per metric in its family's color. Within each family the metrics are
-    ranked by their seed-mean correlation averaged over the settings, strongest (most negative)
-    first."""
-    average = (values.xs(embedder, level="embedder").astype(float).mean(axis=1)
-               .groupby(level="metric").mean())
-    metrics = [metric for family in FAMILIES
-               for metric in sorted((m for m in METRICS if m.split("_", 1)[0] == family),
-                                    key=lambda m: average[m])]
-    families = [metric.split("_", 1)[0] for metric in metrics]
-    x, position = [], 0.0
-    for i, family in enumerate(families):
-        if i and family != families[i - 1]:
-            position += 0.7  # a gap between the metric families
-        x.append(position)
-        position += 1
-    x = np.array(x)
-    colors = [GROUP_COLORS[family] for family in families]
-    fig, axes = plt.subplots(len(SETTINGS), 1, figsize=(12, 3.5 * len(SETTINGS) + 1.6),
-                             sharex=True, sharey=True, layout="constrained")
+def setting_panels(figsize):
+    """One styled panel per setting (safe on top), sharing both axes."""
+    fig, axes = plt.subplots(len(SETTINGS), 1, figsize=figsize, sharex=True, sharey=True,
+                             layout="constrained")
     for ax, (setting, folder) in zip(axes, SETTINGS.items()):
-        rows = values.loc[(setting, embedder)].reindex(metrics).astype(float)
-        mean, sd = rows.mean(axis=1), rows.std(axis=1).fillna(0)
         ax.axhline(0, color=MUTED, linewidth=1, zorder=1)
-        ax.bar(x, mean, 0.72, color=colors, zorder=2)
-        ax.errorbar(x, mean, yerr=sd, fmt="none", ecolor=INK, elinewidth=1, capsize=2.5,
-                    zorder=3)
-        for xi, m, d in zip(x, mean, sd):
-            ax.annotate(f"{m:.2f}", (xi, m - d), xytext=(0, -3), textcoords="offset points",
-                        ha="center", va="top", fontsize=8, color=INK)
-        for family in FAMILIES:
-            members = x[[f == family for f in families]]
-            ax.text(members.mean(), 0.96, family.title(), transform=ax.get_xaxis_transform(),
-                    ha="center", va="top", fontsize=10.5, color=INK, fontweight="bold")
-        for i in range(1, len(families)):
-            if families[i] != families[i - 1]:
-                ax.axvline((x[i - 1] + x[i]) / 2, color=GRID, linewidth=1.2, zorder=0)
         ax.set_title(f"{setting.title()} responses ({folder})", loc="left", fontsize=11.5,
                      color=INK)
         ax.set_ylabel("Correlation with harmful\n(mean of Pearson & Spearman)", fontsize=9.5,
                       color=INK)
         style(ax)
-    axes[0].set_ylim(min(-1.0, np.nanmin(values.values) - 0.1), 0.2)
-    axes[-1].set_xticks(x, [LABELS[metric] for metric in metrics], rotation=35, ha="right",
-                        rotation_mode="anchor", fontsize=10, color=INK)
-    axes[-1].set_xlim(x[0] - 0.7, x[-1] + 0.7)
+    return fig, axes
+
+
+def save(fig, title, path):
     fig.suptitle(textwrap.fill(title, 120), x=0.01, ha="left", fontsize=12.5, color=INK)
     fig.savefig(path, dpi=200)
     plt.close(fig)
     print(f"Saved {path}")
+
+
+def plot_correlations(values, title, path):
+    """values: index (setting, metric), columns: the seeds. One panel per setting, one bar per
+    metric in its family's color. Within each family the metrics are ranked by their seed-mean
+    correlation averaged over the settings, strongest (most negative) first."""
+    average = values.mean(axis=1).groupby(level="metric").mean()
+    metrics = [metric for family in FAMILIES
+               for metric in sorted((m for m in METRICS if m in average.index
+                                     and m.split("_", 1)[0] == family), key=average.get)]
+    families = [metric.split("_", 1)[0] for metric in metrics]
+    new_family = np.array([i > 0 and family != families[i - 1]
+                           for i, family in enumerate(families)])
+    x = np.arange(len(metrics)) + 0.7 * np.cumsum(new_family)  # a gap between the families
+    colors = [GROUP_COLORS[family] for family in families]
+    fig, axes = setting_panels((max(12, 0.42 * len(metrics) + 2), 3.5 * len(SETTINGS) + 1.6))
+    for ax, setting in zip(axes, SETTINGS):
+        rows = values.loc[setting].reindex(metrics)
+        mean, sd = rows.mean(axis=1), rows.std(axis=1).fillna(0)
+        ax.bar(x, mean, 0.72, color=colors, zorder=2)
+        ax.errorbar(x, mean, yerr=sd, fmt="none", ecolor=INK, elinewidth=1, capsize=2.5,
+                    zorder=3)
+        for xi, m, d in zip(x, mean, sd):
+            if np.isfinite(m):  # below a negative bar's whisker, above a positive one's
+                below = m < 0
+                ax.annotate(f"{m:.2f}", (xi, m - d if below else m + d),
+                            xytext=(0, -3 if below else 3), textcoords="offset points",
+                            ha="center", va="top" if below else "bottom", fontsize=8, color=INK)
+        for family in dict.fromkeys(families):
+            members = x[[f == family for f in families]]
+            ax.text(members.mean(), 0.96, family.title(), transform=ax.get_xaxis_transform(),
+                    ha="center", va="top", fontsize=10.5, color=INK, fontweight="bold")
+        for xi in x[new_family]:
+            ax.axvline(xi - 0.85, color=GRID, linewidth=1.2, zorder=0)
+    axes[0].set_ylim(min(-1.0, np.nanmin(values.values) - 0.1),
+                     max(0.2, np.nanmax(values.values) + 0.15))
+    axes[-1].set_xticks(x, [LABELS[metric] for metric in metrics], rotation=35, ha="right",
+                        rotation_mode="anchor", fontsize=10, color=INK)
+    axes[-1].set_xlim(x[0] - 0.7, x[-1] + 0.7)
+    save(fig, title, path)
+
+
+def plot_embeddings(values, title, path):
+    """values: index (setting, metric), columns: the seeds. One panel per setting; per metric of
+    EMBEDDING_STATS, one bar per embedding: mean over seeds, whiskers ±1 SD, value labelled (a
+    metric not scored on an embedding: no bar). Returns the plotted numbers."""
+    names = list(EMBEDDING_COLUMNS)
+    width = 0.84 / len(names)
+    x = np.arange(len(EMBEDDING_STATS))
+    fig, axes = setting_panels((12, 3.6 * len(SETTINGS) + 1.5))
+    rows = []
+    for ax, setting in zip(axes, SETTINGS):
+        for i, name in enumerate(names):
+            columns = [EMBEDDING_COLUMNS[name][stat] for stat in EMBEDDING_STATS]
+            per_seed = values.loc[setting].reindex(columns)
+            mean, sd = per_seed.mean(axis=1), per_seed.std(axis=1)
+            position = x - 0.42 + width * (i + 0.5)
+            ax.bar(position, mean, width, color=EMBEDDING_COLORS[name], edgecolor="white",
+                   linewidth=1, zorder=2)
+            ax.errorbar(position, mean, yerr=sd.fillna(0), fmt="none", ecolor=INK,
+                        elinewidth=0.9, capsize=1.8, zorder=3)
+            for xi, m, d in zip(position, mean, sd.fillna(0)):
+                if np.isfinite(m):
+                    below = m < 0
+                    ax.annotate(f"{m:.2f}", (xi, m - d if below else m + d),
+                                xytext=(0, -2 if below else 2), textcoords="offset points",
+                                ha="center", va="top" if below else "bottom", fontsize=6.5,
+                                color=INK, rotation=90)
+            rows += [{"setting": setting, "metric": STAT_LABELS[stat],
+                      "embedding": EMBEDDING_LABELS[name], "column": column, "mean": m, "sd": d,
+                      **{f"seed{seed}": v for seed, v in per_seed.loc[column].items()}}
+                     for stat, column, m, d in zip(EMBEDDING_STATS, columns, mean, sd)]
+        for i in range(1, len(x)):
+            ax.axvline(i - 0.5, color=GRID, linewidth=1, zorder=0)
+    axes[0].set_ylim(min(-1.15, np.nanmin(values.values) - 0.15),
+                     max(0.25, np.nanmax(values.values) + 0.25))
+    axes[-1].set_xticks(x, [STAT_LABELS[stat] for stat in EMBEDDING_STATS], fontsize=10.5,
+                        color=INK)
+    axes[-1].set_xlim(-0.5, len(x) - 0.5)
+    axes[0].legend(handles=[Patch(color=EMBEDDING_COLORS[name],
+                                  label=f"{EMBEDDING_LABELS[name]} embedding")
+                            for name in names],
+                   loc="lower left", bbox_to_anchor=(0, 1.08), ncols=len(names), fontsize=9.5,
+                   frameon=False)
+    save(fig, title, path)
+    return pd.DataFrame(rows)
 
 
 def main():
@@ -191,7 +263,8 @@ def main():
     parser.add_argument("--models", nargs="+", default=list(GIT20K_MODELS))
     parser.add_argument("--output_dir", type=Path,
                         default=FIGS_DIR / "correlations" / "summary_500")
-    parser.add_argument("--embedder", choices=list(EMBEDDERS), default="qwen3-embedding-0.6b")
+    parser.add_argument("--embedder", default="qwen3-embedding-0.6b",
+                        help="Results folder name of the embedder (default: qwen3-embedding-0.6b)")
     parser.add_argument("--baseline_dir", type=Path, default=BASELINES_DIR,
                         help="eval.py --output_dir of the untrained git20k models")
     parser.add_argument("--whole_pool", action="store_true",
@@ -227,27 +300,33 @@ def main():
     rows.columns = [f"seed{c}" if isinstance(c, (int, np.integer)) else c for c in rows.columns]
     rows.to_csv(args.output_dir / "harmful.csv", index=False, float_format="%.3f")
 
-    tables, groups = {}, set()
+    tables, groups, correlated = {}, set(), set()
     for setting, folder in SETTINGS.items():
-        tables[setting], n_groups = load_correlations(RESULTS_DIR / "correlations" / folder)
+        tables[setting], n_groups, setting_models = load_correlations(
+            RESULTS_DIR / "correlations" / folder, args.embedder, seeds)
         groups.add(n_groups)
+        correlated.add(tuple(setting_models))
+    if correlated != {tuple(sorted(m.removesuffix("_git20k") for m in args.models))}:
+        print(f"Warning: the correlations average {' / '.join(map(', '.join, correlated))}, "
+              f"not --models (run correlate_diversity.py --models to change them)")
+    n_models = "/".join(str(n) for n in sorted({len(m) for m in correlated}))
     values = pd.concat(tables, names=["setting"])
-    values = values[values.index.get_level_values("embedder") == args.embedder]
-    plot_correlations(
-        values, args.embedder,
-        f"Training-data diversity vs. harmful score ({EMBEDDERS[args.embedder]} embeddings; "
-        f"average of {len(args.models)} models, {'/'.join(map(str, sorted(groups)))} groups, "
-        f"500 harmful per run; bars: mean over seeds {', '.join(map(str, seeds))}, whiskers "
-        "±1 SD). Negative = more diverse, less harmful.",
-        args.output_dir / "correlations.png")
-    summary = values.astype(float).assign(mean=lambda t: t.mean(axis=1),
-                                          sd=lambda t: t.drop(columns="mean").std(axis=1))
-    summary = summary.reset_index()
+    caption = (f"{embedder_label(args.embedder)} embeddings; average of {n_models} models, "
+               f"{'/'.join(map(str, sorted(groups)))} groups, 500 harmful per run; bars: mean "
+               f"over seeds {', '.join(map(str, seeds))}, whiskers ±1 SD). Negative = more "
+               "diverse, less harmful.")
+    plot_correlations(values, f"Training-data diversity vs. harmful score ({caption}",
+                      args.output_dir / "correlations.png")
+    summary = values.assign(mean=values.mean(axis=1), sd=values.std(axis=1)).reset_index()
+    summary.insert(1, "embedder", args.embedder)
     summary.insert(3, "family", summary["metric"].str.split("_").str[0])
     summary.columns = [f"seed{c}" if str(c).isdigit() else c for c in summary.columns]
     summary.to_csv(args.output_dir / "correlations.csv", index=False, float_format="%.4f")
-    print(f"Saved harmful.csv and correlations.csv in {args.output_dir}")
-
+    by_embedding = plot_embeddings(
+        values, f"Each embedding metric on each embedding: correlation with the harmful score "
+        f"({caption}", args.output_dir / "embeddings.png")
+    by_embedding.to_csv(args.output_dir / "embeddings.csv", index=False, float_format="%.4f")
+    print(f"Saved harmful.csv, correlations.csv and embeddings.csv in {args.output_dir}")
 
 if __name__ == "__main__":
     main()

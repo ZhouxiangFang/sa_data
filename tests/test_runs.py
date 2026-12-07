@@ -238,6 +238,11 @@ class CorrelationTests(unittest.TestCase):
         self.assertTrue(np.isnan(coefficient["m1", "semantic_vendi↑", "pearson"]))  # constant
         seeds = pd.DataFrame(corr.correlation_rows(by_seed[by_seed["seed"] == 86], "86"))
         self.assertEqual(seeds.query("model == 'Average'")["n_groups"].iloc[0], 2)
+        # Metrics a CSV lacks (scored before they existed) are left out.
+        mixed = [metric for metric in cd.METRICS if metric.startswith("mixed_")]
+        _, points = corr.pair(runs, self.diversity().drop(columns=mixed))
+        self.assertEqual(pd.DataFrame(corr.correlation_rows(points, "mean"))["metric"].unique()
+                         .tolist(), [metric for metric in cd.METRICS if metric not in mixed])
 
 
 if __name__ == "__main__":

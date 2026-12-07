@@ -120,8 +120,7 @@ from helper import (DEFAULT_MAX_LENGTH, DEFAULT_SEED, SELECTION_DATASETS, add_po
                     model_mapping, overrefusal_test_datasets, pool_tag, prompt_lengths,
                     safety_test_datasets, selection_csv)
 
-METRICS = tuple(metric.rstrip("↑↓") for metric in cd.METRICS
-                if metric not in cd.SCORE_ONLY_METRICS)
+METRICS = tuple(metric.rstrip("↑↓") for metric in cd.SELECTION_METRICS)
 # Metrics selected together, by the mean of their percentile ranks among each step's candidates.
 COMBINED = {"combined_distinct_2_knn_3": ("lexical_distinct_2", "structural_knn_cosine_3"),
             "combined_distinct_2_knn_1": ("lexical_distinct_2", "structural_knn_cosine_1")}
@@ -357,7 +356,7 @@ class Features:
         if cached is None or not set(prompts) <= set(cached["prompt"]):
             unique = list(dict.fromkeys(prompts))
             print(f"POS-tagging {len(unique):,} prompts...", flush=True)
-            tagged = cd.tag_texts(unique, num_proc)
+            tagged = cd.tag_texts(unique, num_proc, mixed=False)
             cached = pd.DataFrame({"prompt": unique,
                                    "tags": [" ".join(tagged[p][0]) for p in unique],
                                    "words": [" ".join(tagged[p][1]) for p in unique]})

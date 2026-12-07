@@ -122,7 +122,7 @@ fi
 if ! skipped diversity; then
     submit_or_echo "diversity_s$seed" python calculate_diversity.py --seeds "$seed" \
         --num_train "$harmful" --response_label_filter "$response_label_filter" \
-        --results_dir "$results"
+        --results_dir "$results" --cache_dir "$SELECTION_CACHE"
 fi
 
 if ! skipped post; then

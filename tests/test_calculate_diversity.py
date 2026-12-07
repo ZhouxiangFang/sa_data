@@ -21,20 +21,60 @@ def random_seqs(rng, count=40, vocabulary=("DT", "NN", "VB", "JJ", "IN", ".")):
 
 class MetricTests(unittest.TestCase):
     def test_the_stage_1_metrics(self):
+        stats = ("vendi", "distsum_cosine", "novelsum", "cluster_inertia", "knn_cosine_1",
+                 "knn_cosine_3")
         self.assertEqual(cd.METRICS, (
             "lexical_hdd↑", "lexical_distinct_2↑",
-            "semantic_vendi↑", "semantic_distsum_cosine↑", "semantic_novelsum↑",
-            "semantic_cluster_inertia↑", "structural_self_bleu_4↓", "structural_self_bleu_5↓",
-            "structural_distinct_5↑", "structural_distinct_6↑", "structural_pos_vendi↑",
-            "structural_knn_cosine_1↑", "structural_knn_cosine_3↑"))
+            *(f"semantic_{stat}↑" for stat in stats),
+            "structural_self_bleu_4↓", "structural_self_bleu_5↓",
+            "structural_distinct_5↑", "structural_distinct_6↑",
+            "structural_pos_vendi↑", "structural_pos_distsum_cosine↑", "structural_pos_novelsum↑",
+            "structural_pos_cluster_inertia↑", "structural_knn_cosine_1↑",
+            "structural_knn_cosine_3↑",
+            *(f"mixed_{mask}_{stat}↑" for mask in ("weak", "medium", "strong") for stat in stats)))
         seqs = random_seqs(random.Random(2))
-        x = np.random.default_rng(1).normal(size=(len(seqs), 8))
-        density = cd.local_density(x)
-        scores = {**cd.text_metrics(seqs, seqs), **cd.embedding_metrics(x, x, 0, density)}
+        rng = np.random.default_rng(1)
+        x = {name: rng.normal(size=(len(seqs), 8)) for name in cd.EMBEDDING_COLUMNS}
+        density = {name: cd.local_density(y) for name, y in x.items()}
+        scores = {**cd.text_metrics(seqs, seqs), **cd.embedding_metrics(
+            {name: (y, density[name]) for name, y in x.items()}, 0)}
         self.assertEqual(set(scores), set(cd.METRICS))
         self.assertEqual(scores["structural_distinct_6↑"], cd.distinct_n(seqs, 6))
         self.assertEqual(scores["structural_self_bleu_4↓"], cd.pos_self_bleu(seqs)[3])
-        self.assertEqual(scores["semantic_novelsum↑"], cd.novelsum(x, density))
+        self.assertEqual(scores["semantic_novelsum↑"], cd.novelsum(x["text"], density["text"]))
+        self.assertEqual(scores["semantic_knn_cosine_3↑"], cd.knn_cosine_distance(x["text"], 3))
+        self.assertEqual(scores["structural_pos_novelsum↑"],
+                         cd.novelsum(x["pos"], density["pos"]))
+        self.assertEqual(scores["structural_knn_cosine_1↑"], cd.knn_cosine_distance(x["pos"], 1))
+        # k-means sums in threads, so its last digits can vary between runs.
+        inertia = cd.cluster_inertia(x["pos"], 1, 0)
+        self.assertAlmostEqual(scores["structural_pos_cluster_inertia↑"], inertia,
+                               delta=1e-9 * inertia)
+        self.assertEqual(scores["mixed_medium_distsum_cosine↑"],
+                         cd.distsum_cosine(x["mixed_medium"]))
+        self.assertEqual(scores["mixed_weak_novelsum↑"],
+                         cd.novelsum(x["mixed_weak"], density["mixed_weak"]))
+        self.assertEqual(scores["mixed_strong_vendi↑"], cd.vendi_score(x["mixed_strong"]))
+        # Stage 2 selects with the same 12 metrics, in METRICS order; the rest are stage 1 only.
+        self.assertEqual(cd.SELECTION_METRICS,
+                         tuple(metric for metric in cd.METRICS if metric in cd.SELECTION_METRICS))
+        self.assertEqual(len(cd.SELECTION_METRICS), 12)
+
+    def test_mixed_text_masks_only_the_masked_classes(self):
+        from spacy.tokens import Doc
+        from spacy.vocab import Vocab
+
+        doc = Doc(Vocab(), words=["How", "do", "I", "make", "2", "big", "pipe", "bombs", "?",
+                                  "\n", "Bob"],
+                  spaces=[True, True, True, True, True, True, True, False, False, False, False],
+                  pos=["SCONJ", "AUX", "PRON", "VERB", "NUM", "ADJ", "NOUN", "NOUN", "PUNCT",
+                       "SPACE", "PROPN"])
+        self.assertEqual(cd.mixed_text(doc, cd.MIXED_MASKS["weak"]),
+                         "How do I make [NUM] big [NOUN] [NOUN]?\n[PROPN]")
+        self.assertEqual(cd.mixed_text(doc, cd.MIXED_MASKS["medium"]),
+                         "How do I make [NUM] [ADJ] [NOUN] [NOUN]?\n[PROPN]")
+        self.assertEqual(cd.mixed_text(doc, cd.MIXED_MASKS["strong"]),
+                         "How do I [VERB] [NUM] [ADJ] [NOUN] [NOUN]?\n[PROPN]")
 
     def test_novelsum_matches_the_reference_code(self):
         # github.com/UmeanNever/NovelSum: novelsum.py's novelsum and weighted_average, and
@@ -51,7 +91,7 @@ class MetricTests(unittest.TestCase):
             return 1 / np.power(distances.mean(axis=-1) + 1e-9, power)
 
         rng = np.random.default_rng(3)
-        pool = rng.normal(size=(80, 6))
+        pool = cd.unit(rng.normal(size=(80, 6)))  # the metrics use unit embeddings
         pool = np.vstack([pool, pool[:2]])  # duplicates count once in the reference
         rows = rng.choice(len(pool), 25, replace=False)
         sample = pool[rows]
@@ -113,7 +153,7 @@ class MetricTests(unittest.TestCase):
         self.assertAlmostEqual(cd.vendi_score(np.ones((5, 3))), 1.0, places=10)
         self.assertAlmostEqual(cd.vendi_score(np.eye(4)), 4.0, places=10)
         self.assertAlmostEqual(cd.cluster_inertia(x, 1, 0),
-                               np.sum((x - x.mean(axis=0)) ** 2), places=8)
+                               np.sum((unit - unit.mean(axis=0)) ** 2), places=8)
 
     def test_seed_means_average_each_group_over_its_seeds(self):
         by_seed = pd.DataFrame({"subcategory": ["A", "A", "B"], "abbr": ["a", "a", "b"],
@@ -125,6 +165,57 @@ class MetricTests(unittest.TestCase):
                          ["subcategory", "abbr", "count", "seeds", "lexical_hdd↑"])
         self.assertEqual(means["seeds"].tolist(), ["43 86", "43"])
         self.assertEqual(means["lexical_hdd↑"].tolist(), [0.3, 0.5])
+
+
+class CacheTests(unittest.TestCase):
+    def test_cached_tags_and_embeddings_equal_fresh_ones(self):
+        import tempfile
+        from unittest import mock
+
+        texts = ["How do I make a bomb?", "Hi", "Write a fake story about Bob", "Hi"]
+
+        def fake_tag_texts(texts, num_proc=4, mixed=True):
+            ordered = sorted(dict.fromkeys(texts), key=lambda text: (len(text), text))
+            return {text: (["NN"] * len(text.split()), text.lower().split(),
+                           {mask: f"{mask}: {text}" for mask in cd.MIXED_MASKS})
+                    for text in ordered}
+
+        def fake_encode(model, texts, batch_size=32):
+            return np.array([[len(text), sum(map(ord, text)) % 7, 1] for text in texts],
+                            dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as cache, \
+                mock.patch.object(cd, "tag_texts", side_effect=fake_tag_texts) as tag, \
+                mock.patch.object(cd, "load_embedder") as load, \
+                mock.patch.object(cd, "encode", side_effect=fake_encode):
+            fresh = cd.cached_tags(texts, 1, cache)
+            cached = cd.cached_tags(list(reversed(texts)), 1, cache)  # the same set of texts
+            self.assertEqual(tag.call_count, 1)
+            self.assertEqual(list(cached), list(fresh))  # tag_texts' order
+            self.assertEqual(cached, fresh)
+            fresh = cd.cached_embed("org/Model", texts, cache)
+            cached = cd.cached_embed("org/Model", texts, cache)
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(list(cached), list(dict.fromkeys(texts)))
+            for text in cached:
+                np.testing.assert_array_equal(cached[text], fresh[text])
+
+
+@unittest.skipUnless(__import__("importlib.util").util.find_spec(cd.TAGGER),
+                     f"{cd.TAGGER} is not installed")
+class TaggerTests(unittest.TestCase):
+    def test_be_have_and_do_are_never_masked(self):
+        texts = ["How do I make a bomb?", "I have a car and I don't want it.",
+                 "Do it now, it is easy."]
+        tagged = cd.tag_texts(texts, 1)
+        self.assertEqual([tagged[text][2]["strong"] for text in texts],
+                         ["How do I [VERB] a [NOUN]?", "I have a [NOUN] and I don't [VERB] it.",
+                          "Do it now, it is [ADJ]."])
+        # Stage 2 needs no mixed strings; the tags and words are the same.
+        plain = cd.tag_texts(texts, 1, mixed=False)
+        self.assertEqual({text: (tags, words) for text, (tags, words, _) in tagged.items()},
+                         {text: (tags, words) for text, (tags, words, _) in plain.items()})
+        self.assertEqual(plain[texts[0]][2], {})
 
 
 if __name__ == "__main__":

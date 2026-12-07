@@ -120,7 +120,8 @@ train_opts=(--seed "$seed" --num_train "$num_train" --response_label_filter
 stage train "$CHILI/train.sh" "${train_opts[@]}"
 
 stage diversity "$CHILI/gpu.sh" python calculate_diversity.py --seeds "$seed" \
-    --num_train "$harmful" --response_label_filter "$response_label_filter" --results_dir "$results"
+    --num_train "$harmful" --response_label_filter "$response_label_filter" --results_dir "$results" \
+    --cache_dir "$SELECTION_CACHE"
 
 post_opts=(--seed "$seed" --num_train "$num_train" --response_label_filter "$response_label_filter")
 [[ -n $selected ]] && post_opts+=(--selected "$selected")
