@@ -264,25 +264,31 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
                 self.assertEqual(len(scores), 30)
 
+    def test_embedding_variants_select_on_their_embedding(self):
+        class Embedded(FakeFeatures):
+            def __init__(self, by_kind):
+                super().__init__(100)
+                self.by_kind = by_kind
+
+            def embeddings(self, kind):
+                return self.by_kind[kind]
+
+        other = FakeFeatures(100, seed=1).x
+        variants = Embedded({"text": self.x, "pos": self.x, "mixed_medium": other})
+        swapped = Embedded({"text": other, "pos": other})
+        initial = self.strata.initial(12, 43)
+        for variant, original in (("mixed_medium_knn_cosine_3", "structural_knn_cosine_3"),
+                                  ("novelselect_5k_mixed_medium", "novelselect_5k")):
+            with self.subTest(variant=variant):
+                self.assertEqual(
+                    sd.select(variant, variants, initial, 30, self.strata, 43, 20, DEVICE),
+                    sd.select(original, swapped, initial, 30, self.strata, 43, 20, DEVICE))
+
 
 class HybridTests(unittest.TestCase):
     def setUp(self):
         self.strata = sd.Strata(["vanilla"] * 70 + ["adversarial"] * 30)
         self.features = FakeFeatures(100)
-
-    def test_cluster_quotas_are_the_kmeans_baselines_counts(self):
-        x = self.features.x
-        for seed, initial, quota, clusters in ((0, [0, 1, 2, 3], 30, 4), (1, [], 25, 3),
-                                               (2, list(range(0, 40, 4)), 40, 6),
-                                               (3, [5, 9], 90, 8)):
-            with self.subTest(seed=seed):
-                labels = sd.KMeans(n_clusters=clusters, n_init=10,
-                                   random_state=seed).fit_predict(x)
-                selected, _ = sd.kmeans_select(x, initial, quota, clusters, seed,
-                                               np.random.default_rng(seed))
-                np.testing.assert_array_equal(
-                    sd.cluster_quotas(labels, initial, quota, clusters),
-                    np.bincount(labels[selected], minlength=clusters))
 
     def test_shortlist_scores_the_semantic_top_fraction_by_the_surface(self):
         class Fixed:
@@ -372,6 +378,27 @@ class HybridTests(unittest.TestCase):
 
     def test_hybrids_are_named_only(self):
         self.assertFalse(set(sd.HYBRIDS) & set(sd.DEFAULT_METHODS))
+
+
+class FeaturesTests(unittest.TestCase):
+    def test_a_larger_pool_appends_its_new_prompts_to_the_cache(self):
+        def tag(texts, num_proc, mixed=False):
+            return {text: (["NN"] * len(text.split()), text.split(), {}) for text in texts}
+
+        def encode(model, texts, batch_size=32):
+            return np.array([[len(text), sum(map(ord, text)) % 7, 1] for text in texts], "f4")
+
+        with tempfile.TemporaryDirectory() as cache, \
+                mock.patch.object(cd, "tag_texts", side_effect=tag) as tagger, \
+                mock.patch.object(cd, "load_embedder"), \
+                mock.patch.object(cd, "encode", side_effect=encode) as encoder:
+            sd.Features(["a b", "c"], cache, 1).prepare(["text"])
+            prompts = ["d e f", "c", "a b"]
+            features = sd.Features(prompts, cache, 1)
+            np.testing.assert_allclose(features.embeddings("text"),
+                                       sd.preprocessing.normalize(encode(None, prompts)))
+        self.assertEqual(tagger.call_args.args[0], ["d e f"])  # only the new prompt
+        self.assertEqual(encoder.call_args.args[1], ["d e f"])
 
 
 class PoolTests(unittest.TestCase):

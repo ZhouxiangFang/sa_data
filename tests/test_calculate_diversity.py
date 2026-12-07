@@ -216,6 +216,11 @@ class TaggerTests(unittest.TestCase):
         self.assertEqual({text: (tags, words) for text, (tags, words, _) in tagged.items()},
                          {text: (tags, words) for text, (tags, words, _) in plain.items()})
         self.assertEqual(plain[texts[0]][2], {})
+        # Stage 2 makes the mixed strings from cached tags, without the transformer.
+        texts.append("Write  a fake story\n\nabout Bob's 3 cats.")
+        tagged = cd.tag_texts(texts, 1)
+        self.assertEqual(cd.mixed_from_tags(texts, [tagged[text][0] for text in texts]),
+                         [tagged[text][2] for text in texts])
 
 
 if __name__ == "__main__":

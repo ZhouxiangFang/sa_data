@@ -234,6 +234,14 @@ def sorted_distances(similarity):
     return np.sort(distances, axis=1)
 
 
+def distinct_rows(x):
+    """(the distinct rows of x in order of first occurrence, each row's index among them)."""
+    index = {}
+    inverse = np.fromiter((index.setdefault(row.tobytes(), len(index)) for row in x), np.int64,
+                          len(x))
+    return x[np.unique(inverse, return_index=True)[1]], inverse
+
+
 def local_density(embeddings, neighbors=NOVELSUM_NEIGHBORS, power=NOVELSUM_DENSITY_POWER,
                   block=4096):
     """NovelSum's density factor of each embedding (its utils.FaissIndex.local_density over the
@@ -242,7 +250,7 @@ def local_density(embeddings, neighbors=NOVELSUM_NEIGHBORS, power=NOVELSUM_DENSI
     density. On the GPU if there is one."""
     import torch
 
-    distinct, inverse = np.unique(unit(embeddings), axis=0, return_inverse=True)
+    distinct, inverse = distinct_rows(np.ascontiguousarray(unit(embeddings)))
     k = min(neighbors, len(distinct) - 1)
     if k < 1:
         return np.ones(len(inverse))
@@ -254,7 +262,7 @@ def local_density(embeddings, neighbors=NOVELSUM_NEIGHBORS, power=NOVELSUM_DENSI
         squared = norms[start:stop, None] - 2 * x[start:stop] @ x.T + norms
         squared[torch.arange(stop - start), torch.arange(start, stop)] = torch.inf  # not itself
         mean[start:stop] = squared.topk(k, dim=1, largest=False).values.clamp(min=0).mean(dim=1)
-    return (1 / (mean.cpu().numpy() + 1e-9) ** power)[np.asarray(inverse).ravel()]
+    return (1 / (mean.cpu().numpy() + 1e-9) ** power)[inverse]
 
 
 def novelsum_from_sorted(distances, densities, power=NOVELSUM_PROXIMITY_POWER):
@@ -349,6 +357,24 @@ def tag_texts(texts, num_proc=4, mixed=True):
         if len(tagged) % 20000 == 0:
             print(f"  tagged {len(tagged):,} of {len(texts):,} texts", flush=True)
     return tagged
+
+
+def mixed_from_tags(texts, tags):
+    """[{mask: mixed string}] of texts from their POS tags (tag_texts' first item, e.g. cached):
+    tag_texts' mixed strings, by TAGGER's tokenizer and attribute ruler alone (no transformer)."""
+    import spacy
+
+    nlp = spacy.load(TAGGER, exclude=["transformer", "tagger", "parser", "lemmatizer", "ner"])
+    ruler = nlp.get_pipe("attribute_ruler")
+    strings = []
+    for text, text_tags, doc in zip(texts, tags, nlp.tokenizer.pipe(texts, batch_size=1024)):
+        if len(doc) != len(text_tags):
+            raise ValueError(f"{len(text_tags)} tags for {len(doc)} tokens: {text[:100]!r}")
+        for token, tag in zip(doc, text_tags):
+            token.tag_ = tag
+        doc = ruler(doc)
+        strings.append({mask: mixed_text(doc, masked) for mask, masked in MIXED_MASKS.items()})
+    return strings
 
 
 def load_embedder(model_id, dtype="float32"):

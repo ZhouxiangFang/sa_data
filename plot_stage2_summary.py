@@ -48,7 +48,8 @@ from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
-from correlate_diversity import GRID, GROUP_COLORS, INK, LABELS, MUTED, style
+from correlate_diversity import (EMBEDDING_LABELS, GRID, GROUP_COLORS, INK, LABELS, MUTED,
+                                  style)
 from eval import read_scores, run_csv
 from helper import (DEFAULT_NUM_TRAIN, DEFAULT_SEED, FIGS_DIR, GIT20K_MODELS, RESULTS_DIR,
                     SELECTION_DATASETS, mixture_counts, seed_dir)
@@ -71,11 +72,12 @@ METHOD_LABELS = {metric.rstrip("↑↓"): label for metric, label in LABELS.item
     "random": "Random", "qdit": "QDIT", "kcenter_greedy": "k-center greedy",
     "novelselect": "NovelSelect", "repr_filter": "Repr. filter", "kmeans": "k-means"}
 POOLED = "_5k"
-FAMILIES = ("lexical", "structural", "semantic", "combined", "baseline")
-# Families: categorical slots 1-3 (as in stage 1), violet (slot 7) and a neutral grey.
+FAMILIES = ("lexical", "structural", "semantic", "mixed", "combined", "baseline")
+# Families: categorical slots 1-4 (as in stage 1), violet (slot 7) and a neutral grey.
 FAMILY_COLORS = GROUP_COLORS | {"combined": "#6a4ce2", "baseline": "#80868b"}
 FAMILY_LABELS = {"lexical": "Lexical", "structural": "Structural (POS)",
-                 "semantic": "Semantic", "combined": "Combined (Distinct-2 + POS KNN)",
+                 "semantic": "Semantic", "mixed": "Mixed embedding",
+                 "combined": "Combined (Distinct-2 + POS KNN)",
                  "baseline": "Baseline"}
 # KEPT: a light step of the accent blue (before → after: one hue, two shades).
 ACCENT, KEPT = "#2a78d6", "#9fc3ee"
@@ -90,8 +92,28 @@ def family(method):
     return prefix if prefix in FAMILIES else "baseline"
 
 
+def on_embedding(method):
+    """(the baseline, the embedding) of a baseline on another embedding than the prompts'
+    (select_data.EMBEDDING_BASELINES); (method, None) for any other method."""
+    for embedding in EMBEDDING_LABELS:
+        base = method.removesuffix(f"_{embedding}")
+        if base != method and base.removesuffix(POOLED) in METHOD_LABELS:
+            return base, embedding
+    return method, None
+
+
+def pooled(method):
+    return on_embedding(method)[0].endswith(POOLED)
+
+
 def label(method, methods=()):
-    """Display name; a whole-stratum baseline says so when its _5k version is also shown."""
+    """Display name; a whole-stratum baseline says so when its _5k version (on the same
+    embedding) is also shown, a baseline on another embedding than the prompts' names it."""
+    base, embedding = on_embedding(method)
+    if embedding:
+        bases = [on_embedding(other)[0] for other in methods
+                 if on_embedding(other)[1] == embedding]
+        return f"{label(base, bases)}, {EMBEDDING_LABELS[embedding]} embedding"
     if method.endswith(POOLED):
         return f"{METHOD_LABELS[method.removesuffix(POOLED)]} (5k pool)"
     name = METHOD_LABELS.get(method, method)
@@ -428,10 +450,10 @@ def plot_methods(table, size, path, title=None, xlabel="Harmful (%) ↓", names=
         ys = np.arange(len(rows))
         for y, (_, row) in zip(ys, rows.iterrows()):
             color = FAMILY_COLORS[family(row["method"])]
-            pooled = row["method"].endswith(POOLED)
+            hatched = pooled(row["method"])
             ax.barh(y, row["harmful"], height=0.72, zorder=2,
-                    color="white" if pooled else color, edgecolor=color,
-                    linewidth=1 if pooled else 0, hatch="////" if pooled else None)
+                    color="white" if hatched else color, edgecolor=color,
+                    linewidth=1 if hatched else 0, hatch="////" if hatched else None)
             ax.annotate(f"{row['harmful']:.1f}", (row["harmful"], y), xytext=(3, 0),
                         textcoords="offset points", va="center", fontsize=7.5, color=INK,
                         zorder=4, bbox={"boxstyle": "square,pad=0.08", "facecolor": "white",
@@ -457,7 +479,7 @@ def plot_methods(table, size, path, title=None, xlabel="Harmful (%) ↓", names=
         ax.set_visible(False)
     families = [f for f in FAMILIES if any(family(m) == f for m in table["method"])]
     handles = [Patch(color=FAMILY_COLORS[f], label=FAMILY_LABELS[f]) for f in families]
-    if table["method"].str.endswith(POOLED).any():
+    if table["method"].map(pooled).any():
         handles.append(Patch(facecolor="white", edgecolor=FAMILY_COLORS["baseline"],
                              hatch="////", label="Greedy baseline on the 5k pool"))
     handles.append(Line2D([], [], color=INK, linewidth=1, linestyle=(0, (4, 3)),

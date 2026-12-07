@@ -84,10 +84,25 @@ which their _5k versions replace since 2026-11-29; the 600-row seed-43 runs have
     knn_3_top10_novelselect knn_3_top10_qdit distinct_2_top10_novelselect distinct_2_top10_qdit
                     the other way around: the top 10% by the surface metric, then the best
                     semantic objective. Score: that objective's (empty for initial rows)
+  embedding variants (an ablation, only when --methods names them): each embedding-based metric
+  and baseline on another embedding (EMBEDDINGS: text, pos, mixed_weak, mixed_medium, mixed_strong)
+    <semantic|structural_pos|mixed_weak|mixed_medium|mixed_strong>_<vendi|distsum_cosine|
+    cluster_inertia|knn_cosine_1|knn_cosine_3>
+                    every embedding metric on every embedding, named as calculate_diversity.py's
+                    column (the POS KNN ones are structural_knn_cosine_1/3), e.g.
+                    mixed_medium_vendi, structural_pos_distsum_cosine, semantic_knn_cosine_3
+    <baseline>_<pos|mixed_weak|mixed_medium|mixed_strong>
+                    every baseline but random (whole stratum and _5k) on that embedding instead of
+                    the prompts', e.g. novelselect_5k_mixed_medium (its densities, Facility
+                    Location and k-means are then that embedding's too)
 Embeddings: Qwen/Qwen3-Embedding-0.6B in float32 (calculate_diversity.embed), of the prompts
-(semantic_*, baselines) or their spaCy POS strings (structural_pos_vendi, structural_knn_*).
-Tags (calculate_diversity.TAGGER) and embeddings of a dataset are cached in
---cache_dir/<tagger>/<dataset> and reused by every seed and setting.
+(text: semantic_*, baselines, hybrids' semantic objectives), their spaCy POS strings (pos:
+structural_pos_*, structural_knn_*) or a mask's mixed strings (mixed_<mask>: words of the
+masked POS classes replaced by the class, as calculate_diversity.py makes them; here from the
+cached tags, calculate_diversity.mixed_from_tags). Tags (calculate_diversity.TAGGER) and each
+embedding of a dataset are cached in --cache_dir/<tagger>/<dataset> and reused by every seed and
+setting; a larger pool (--with_unnatural) appends its new prompts. The embeddings the methods
+need and the cache lacks are made first, with one model load.
 
 Ablation (--with_unnatural, alert_dpo and nemotron): keeps the unnatural rows. Its subsets go to
 <dataset>[_refusal]_with_unnatural/.
@@ -156,6 +171,22 @@ DEFAULT_METHODS = METRICS + tuple(COMBINED) + tuple(
     name for name in BASELINES if name not in POOLED_BASELINES.values())
 # Controls: random rows with the prompt lengths of a metric's subset (not in the defaults).
 LENGTH_MATCHED = {f"length_matched_{method}": method for method in METRICS + tuple(COMBINED)}
+# Embeddings (calculate_diversity's): the prompts (text), their POS strings (pos) and the mixed
+# strings of each mask (mixed_<mask>).
+EMBEDDINGS = tuple(cd.EMBEDDING_COLUMNS)
+EMBEDDING_FILES = {"text": "semantic", "pos": "structural"}  # cache files' older names
+# Every embedding metric on every embedding, named as calculate_diversity's column:
+# (embedding, stat). NovelSum's greedy selector is the novelselect baselines.
+EMBEDDING_METRICS = {column.rstrip("↑"): (embedding, stat)
+                     for embedding, columns in cd.EMBEDDING_COLUMNS.items()
+                     for stat, column in columns.items() if stat != "novelsum"}
+# Every baseline but random on each other embedding: (baseline, embedding).
+EMBEDDING_BASELINES = {f"{baseline}_{embedding}": (baseline, embedding)
+                       for baseline in BASELINES if baseline != "random"
+                       for embedding in EMBEDDINGS if embedding != "text"}
+# The embedding variants (an ablation, selected by name only).
+EMBEDDING_VARIANTS = (tuple(name for name in EMBEDDING_METRICS if name not in METRICS)
+                      + tuple(EMBEDDING_BASELINES))
 # Hybrids (an ablation, selected by name only): a semantic baseline and a surface metric together,
 # per stratum on the metrics' fresh pools of --candidates rows (see the module doc).
 SURFACES = {"knn_3": "structural_knn_cosine_3", "distinct_2": "lexical_distinct_2"}
@@ -168,6 +199,8 @@ HYBRIDS = {
     # The other way around: the surface metric shortlists, the semantic objective picks.
     **{f"{key}_top10_{semantic}": (semantic, "surface_top10", metric)
        for key, metric in SURFACES.items() for semantic in ("novelselect", "qdit")}}
+# Methods that fill each stratum on its own (a metric scores each group of strata together).
+PER_STRATUM = frozenset(BASELINES) | frozenset(EMBEDDING_BASELINES) | frozenset(HYBRIDS)
 EMBEDDER = "Qwen/Qwen3-Embedding-0.6B"
 # Nemotron prompt sources: Aegis v2 (human-written) and sdg_sscr (synthetic requests in six
 # extreme-harm categories, the card's sdg_sensitive_categories) are plain requests; sdg_jailbreaks
@@ -378,24 +411,24 @@ def ngram_counts(seqs, n):
 
 
 class Features:
-    """POS tags, words and embeddings of the pool prompts, cached per dataset in cache_dir."""
+    """POS tags, words and embeddings of the pool prompts, cached per dataset in cache_dir: the
+    rows of texts.parquet (a later pool's new prompts are appended) and, row for row, of each
+    embedding's .npy (embedded for the rows it lacks when first needed)."""
 
     def __init__(self, prompts, cache_dir, num_proc):
         self.prompts, self.counts = prompts, {}
         self.cache_dir = Path(cache_dir)
-        texts = self.cache_dir / "texts.parquet"
-        cached = pd.read_parquet(texts) if texts.exists() else None
-        if cached is None or not set(prompts) <= set(cached["prompt"]):
-            unique = list(dict.fromkeys(prompts))
-            print(f"POS-tagging {len(unique):,} prompts...", flush=True)
-            tagged = cd.tag_texts(unique, num_proc, mixed=False)
-            cached = pd.DataFrame({"prompt": unique,
-                                   "tags": [" ".join(tagged[p][0]) for p in unique],
-                                   "words": [" ".join(tagged[p][1]) for p in unique]})
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            cached.to_parquet(texts)
-            for stale in self.cache_dir.glob("*.npy"):
-                stale.unlink()
+        path = self.cache_dir / "texts.parquet"
+        cached = pd.read_parquet(path) if path.exists() else None
+        known = set() if cached is None else set(cached["prompt"])
+        new = [prompt for prompt in dict.fromkeys(prompts) if prompt not in known]
+        if new:
+            print(f"POS-tagging {len(new):,} prompts...", flush=True)
+            tagged = cd.tag_texts(new, num_proc, mixed=False)
+            new = pd.DataFrame({"prompt": new, "tags": [" ".join(tagged[p][0]) for p in new],
+                                "words": [" ".join(tagged[p][1]) for p in new]})
+            cached = new if cached is None else pd.concat([cached, new], ignore_index=True)
+            cd.replace_atomically(path, lambda temporary: cached.to_parquet(temporary))
         self.cached = cached
         index = dict(zip(cached["prompt"], range(len(cached))))
         self.rows = np.asarray([index[prompt] for prompt in prompts])
@@ -410,15 +443,52 @@ class Features:
             self.counts[kind, n] = ngram_counts(getattr(self, kind), n)
         return self.counts[kind, n]
 
+    def path(self, kind):
+        return self.cache_dir / f"{EMBEDDING_FILES.get(kind, kind)}.npy"
+
+    def prepare(self, kinds):
+        """Embed, with one model load, the cached rows each embedding's file lacks: the prompts
+        (kind text), their POS strings (pos) or a mask's mixed strings (mixed_<mask>, from the
+        cached tags). A file of more rows than texts.parquet is embedded anew."""
+        size, starts = len(self.cached), {}
+        for kind in kinds:
+            done = len(np.load(self.path(kind), mmap_mode="r")) if self.path(kind).exists() else 0
+            if done != size:
+                starts[kind] = done if done < size else 0
+        if not starts:
+            return
+        prompts, tags = self.cached["prompt"].tolist(), self.cached["tags"].tolist()
+        first = min((start for kind, start in starts.items() if kind.startswith("mixed_")),
+                    default=size)
+        mixed = []
+        if first < size:
+            print(f"Masking {size - first:,} prompts by their tags...", flush=True)
+            mixed = cd.mixed_from_tags(prompts[first:], [text.split() for text in tags[first:]])
+        missing = {kind: (prompts[start:] if kind == "text" else tags[start:] if kind == "pos"
+                          else [strings[kind.removeprefix("mixed_")]
+                                for strings in mixed[start - first:]])
+                   for kind, start in starts.items()}
+        texts = list(dict.fromkeys(text for strings in missing.values() for text in strings))
+        print(f"Embedding {len(texts):,} distinct strings ({', '.join(missing)}) with "
+              f"{EMBEDDER}...", flush=True)
+        vectors = dict(zip(texts, cd.encode(cd.load_embedder(EMBEDDER), texts)))
+        for kind, strings in missing.items():
+            matrix = np.stack([vectors[text] for text in strings]).astype(np.float32)
+            if starts[kind]:
+                matrix = np.concatenate([np.load(self.path(kind)), matrix])
+
+            def save(temporary, matrix=matrix):
+                with open(temporary, "wb") as handle:
+                    np.save(handle, matrix)
+            cd.replace_atomically(self.path(kind), save)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def embeddings(self, kind):
-        """float64 unit embeddings of the prompts (semantic) or POS strings (structural)."""
-        path = self.cache_dir / f"{kind}.npy"
-        if not path.exists():
-            texts = self.cached["prompt" if kind == "semantic" else "tags"].tolist()
-            print(f"Embedding {len(texts):,} {kind} texts with {EMBEDDER}...", flush=True)
-            vectors = cd.embed(EMBEDDER, list(dict.fromkeys(texts)))
-            np.save(path, np.stack([vectors[text] for text in texts]).astype(np.float32))
-        return preprocessing.normalize(np.load(path, mmap_mode="r")[self.rows].astype(np.float64))
+        """float64 unit embeddings of the prompts of an embedding (EMBEDDINGS)."""
+        self.prepare([kind])
+        return preprocessing.normalize(
+            np.load(self.path(kind), mmap_mode="r")[self.rows].astype(np.float64))
 
 
 def tensor(array, device, dtype=torch.float64):
@@ -840,7 +910,7 @@ class Vendi:
         members = self.x[self.members]
         among = members @ members.T
         eigenvalues, eigenvectors = np.linalg.eigh((among + among.T) / 2)
-        projections = np.ascontiguousarray(self.x[rows] @ members.T @ eigenvectors)
+        projections = np.ascontiguousarray(self.x[rows] @ (members.T @ eigenvectors))
         out = np.empty(len(rows))
         bordered_vendi(eigenvalues, projections, out)
         return out
@@ -863,20 +933,20 @@ class KCenterGreedy:
 
 
 class FacilityLocation:
-    """Score: sum over the stratum of each row's largest cosine similarity to a selected row."""
+    """Score: sum over the stratum of each row's largest cosine similarity to a selected row
+    (float32 similarities, computed per block of candidates)."""
 
     def __init__(self, x, device, block=1024):
-        x = tensor(x, device, torch.float32)
-        self.similarity = x @ x.T  # float32: 27 GB for WildJailbreak's 83k adversarial rows
+        self.x = tensor(x, device, torch.float32)
         self.covered = torch.full((len(x),), -math.inf, dtype=torch.float64, device=device)
         self.block = block
 
     def add(self, i):
-        self.covered = torch.maximum(self.covered, self.similarity[i].double())
+        self.covered = torch.maximum(self.covered, (self.x @ self.x[i]).double())
 
     def scores(self, rows):
         covered = self.covered.clamp(min=-1)  # nothing covered yet: every row gains fully
-        gain = torch.cat([(self.similarity[rows[start:start + self.block]].double() - covered)
+        gain = torch.cat([((self.x[rows[start:start + self.block]] @ self.x.T).double() - covered)
                           .clamp_(min=0).sum(dim=1)
                           for start in range(0, len(rows), self.block)])
         return covered.sum() + gain
@@ -885,26 +955,17 @@ class FacilityLocation:
 class NovelSelect:
     """Score: NovelSum's novelty of a row given the selected rows (novelselect.py)."""
 
-    def __init__(self, x, size, device, neighbors=10, density_power=0.5):
+    def __init__(self, x, size, device):
         self.x = tensor(x, device)
-        # Density: (mean squared L2 distance to the nearest distinct rows) ** -0.5.
-        distinct, inverse = np.unique(x.astype(np.float32), axis=0, return_inverse=True)
-        points = tensor(distinct, device)
-        norms = (points * points).sum(dim=1)
-        k = min(neighbors, len(points) - 1)
-        nearest = torch.cat([
-            (norms[s:s + 2048].unsqueeze(1) - 2 * points[s:s + 2048] @ points.T + norms)
-            .topk(k + 1, dim=1, largest=False).values[:, 1:].clamp_(min=0)
-            for s in range(0, len(points), 2048)])
-        self.density = (1 / (nearest.mean(dim=1) + 1e-9) ** density_power)[
-            tensor(np.asarray(inverse).ravel(), device, torch.int64)]
+        self.density = tensor(cd.local_density(x), device)  # among the stratum's rows
         # weighted[c, j]: density-weighted distance from row c to the j-th selected row.
         self.weighted = torch.empty(len(x), size, dtype=torch.float64, device=device)
         self.rank_weights = 1 / torch.arange(1, size + 1, dtype=torch.float64, device=device)
         self.n = 0
 
     def add(self, i):
-        self.weighted[:, self.n] = (1 - self.x @ self.x[i]) * (self.density + self.density[i])
+        self.weighted[:, self.n] = ((1 - self.x @ self.x[i]).clamp_(min=0)
+                                    * (self.density + self.density[i]))
         self.n += 1
 
     def scores(self, rows):
@@ -1058,33 +1119,25 @@ def repr_filter(x, initial, quota, rng):
 
 
 def kmeans_select(x, initial, quota, n_clusters, seed, rng):
-    """An equal number of random rows from each k-means cluster (initial rows count)."""
+    """Random rows from each k-means cluster up to its cluster_quotas count (initial rows count);
+    score: the row's cluster."""
     clusters = min(n_clusters, len(x))
     labels = KMeans(n_clusters=clusters, n_init=10, random_state=seed).fit_predict(x)
-    waiting = [[int(row) for row in rng.permutation(np.flatnonzero(labels == cluster))
-                if row not in set(initial)] for cluster in range(clusters)]
-    held = np.bincount(labels[initial], minlength=clusters) if len(initial) else np.zeros(
-        clusters, dtype=np.int64)
-    selected, scores = list(initial), []
-    share = [quota // clusters + (cluster < quota % clusters) for cluster in range(clusters)]
-    # Fill every cluster to its share, then spread what small clusters could not supply.
-    for limit in (share, [quota] * clusters):
-        progress = True
-        while len(selected) < quota and progress:
-            progress = False
-            for cluster in range(clusters):
-                if waiting[cluster] and held[cluster] < limit[cluster] and len(selected) < quota:
-                    selected.append(waiting[cluster].pop())
-                    scores.append(float(cluster))
-                    held[cluster] += 1
-                    progress = True
+    initial = np.asarray(initial, dtype=np.int64)
+    room = (cluster_quotas(labels, initial, quota, clusters)
+            - np.bincount(labels[initial], minlength=clusters))
+    selected, scores = initial.tolist(), []
+    for cluster in range(clusters):
+        rows = rng.permutation(np.setdiff1d(np.flatnonzero(labels == cluster), initial))
+        selected += rows[:room[cluster]].tolist()
+        scores += [float(cluster)] * int(room[cluster])
     return selected, scores
 
 
 def cluster_quotas(labels, initial, quota, clusters):
-    """Rows per cluster that kmeans_select ends with (its fill order, without the draws): the
-    initial rows, then an equal share per cluster, then what small clusters could not supply,
-    one row per cluster in turn."""
+    """Rows per cluster of a subset of `quota` (the kmeans baseline's and hybrids'): the initial
+    rows, then an equal share per cluster, then what small clusters could not supply, one row per
+    cluster in turn."""
     labels = np.asarray(labels)
     held = np.bincount(labels[np.asarray(initial, dtype=np.int64)], minlength=clusters)
     waiting = np.bincount(labels, minlength=clusters) - held
@@ -1103,10 +1156,10 @@ def cluster_quotas(labels, initial, quota, clusters):
     return held
 
 
-def select_baseline(name, x, initial, quota, seed, rng, device):
+def select_baseline(name, x, initial, quota, seed, rng, device, label=None):
     """A baseline on one stratum (local row indices): its rows and a score per added row. A
     POOLED_BASELINES name runs its greedy baseline on a fresh POOLED_SIZE pool per step."""
-    label, candidates = name, POOLED_SIZE if name in POOLED_BASELINES else None
+    label, candidates = label or name, POOLED_SIZE if name in POOLED_BASELINES else None
     name = POOLED_BASELINES.get(name, name)
     if name == "random":
         rest = rng.permutation(np.setdiff1d(np.arange(len(x)), initial))[:quota - len(initial)]
@@ -1145,7 +1198,7 @@ def metric_select(method, features, initial, strata_rows, quotas, rngs, candidat
     first, last = reference(initial), reference(selected)
     # The incremental score must equal the metric from scratch (k-means keeps the best solution
     # it found, which a fresh fit may miss).
-    if method != "semantic_cluster_inertia" and not math.isclose(
+    if not method.endswith("cluster_inertia") and not math.isclose(
             added[-1], last, rel_tol=1e-6, abs_tol=1e-9):
         raise SystemExit(f"{label}: final score {added[-1]!r} differs from the metric on the "
                          f"selected rows, {last!r}")
@@ -1160,7 +1213,7 @@ def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, ca
     then after each added row); for rank, nan then each added row's mean percentile rank; for
     surface_top10, nan then each added row's semantic score."""
     semantic, mode, surface = HYBRIDS[method]
-    x = features.embeddings("semantic")[rows]
+    x = features.embeddings("text")[rows]
     objective, reference = build_objective(surface, features, quota, seed, device)
     if mode == "clusters":
         # The kmeans baseline's clusters and rows per cluster (each cluster a quota of its own).
@@ -1207,17 +1260,18 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
     initial = set(int(row) for row in initial)
     # A baseline or hybrid fills each stratum on its own; a metric scores each group of strata
     # together.
-    units = ([[stratum] for stratum in range(len(quotas))]
-             if method in BASELINES or method in HYBRIDS else strata.groups)
+    units = ([[stratum] for stratum in range(len(quotas))] if method in PER_STRATUM
+             else strata.groups)
     for unit in units:
         rows = [strata.rows(stratum) for stratum in unit]
         start = [int(row) for part in rows for row in part if int(row) in initial]
         rngs = [np.random.default_rng((seed, stratum)) for stratum in unit]
         quota = int(sum(quotas[stratum] for stratum in unit))
-        if method in BASELINES:
+        if method in BASELINES or method in EMBEDDING_BASELINES:
+            baseline, embedding = EMBEDDING_BASELINES.get(method, (method, "text"))
             local = [int(i) for i in np.flatnonzero(np.isin(rows[0], start))]
-            picked, added = select_baseline(method, features.embeddings("semantic")[rows[0]],
-                                            local, quota, seed, rngs[0], device)
+            picked, added = select_baseline(baseline, features.embeddings(embedding)[rows[0]],
+                                            local, quota, seed, rngs[0], device, method)
             picked, added = [int(rows[0][i]) for i in picked], [math.nan] * len(start) + added
         elif method in HYBRIDS:
             label = f"{method} ({strata.names[unit[0]]})"
@@ -1234,6 +1288,19 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
         scores += added
         orders += [0] * len(start) + list(range(1, quota - len(start) + 1))
     return selected, scores, orders
+
+
+def embeddings_of(method):
+    """The embeddings (EMBEDDINGS) a method selects on."""
+    if method in COMBINED:
+        return set().union(*map(embeddings_of, COMBINED[method]))
+    if method in HYBRIDS:
+        return {"text"} | embeddings_of(HYBRIDS[method][2])
+    if method in EMBEDDING_METRICS:
+        return {EMBEDDING_METRICS[method][0]}
+    if method in EMBEDDING_BASELINES:
+        return {EMBEDDING_BASELINES[method][1]}
+    return {"text"} if method in BASELINES else set()
 
 
 def build_objective(metric, features, size, seed, device):
@@ -1253,15 +1320,16 @@ def build_objective(metric, features, size, seed, device):
         objective = PosSelfBleu([features.ngrams("tags", n) for n in range(1, k + 1)],
                                 [len(seq) for seq in features.tags], device)
         return objective, lambda rows: cd.pos_self_bleu(tags(rows), k)[k - 1]
-    x = features.embeddings("semantic" if metric.startswith("semantic_") else "structural")
-    if metric in ("semantic_vendi", "structural_pos_vendi"):
+    embedding, stat = EMBEDDING_METRICS[metric]
+    x = features.embeddings(embedding)
+    if stat == "vendi":
         return Vendi(x), lambda rows: cd.vendi_score(x[rows])
-    if metric == "semantic_distsum_cosine":
+    if stat == "distsum_cosine":
         return DistSum(x, device), lambda rows: cd.distsum_cosine(x[rows])
-    if metric == "semantic_cluster_inertia":
+    if stat == "cluster_inertia":
         return (ClusterInertia(x, n_clusters, seed, device),
                 lambda rows: cd.cluster_inertia(x[rows], n_clusters, seed))
-    k = int(metric[-1])
+    k = int(stat[-1])
     return KnnCosine(x, k, device), lambda rows: cd.knn_cosine_distance(x[rows], k)
 
 
@@ -1322,7 +1390,7 @@ def main():
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--methods", nargs="+",
                         choices=(METRICS + tuple(COMBINED) + BASELINES + tuple(LENGTH_MATCHED)
-                                 + tuple(HYBRIDS)),
+                                 + tuple(HYBRIDS) + EMBEDDING_VARIANTS),
                         default=list(DEFAULT_METHODS))
     parser.add_argument("--mixed_diversity", action="store_true",
                         help="Ablation: each metric on the whole subset, both strata together "
@@ -1355,10 +1423,9 @@ def main():
     if args.mixed_diversity:
         if set(args.methods) & set(LENGTH_MATCHED):
             parser.error("--mixed_diversity has no length_matched controls")
-        per_stratum = set(BASELINES) | set(HYBRIDS)
-        if set(args.methods) & per_stratum and args.methods != list(DEFAULT_METHODS):
+        if set(args.methods) & PER_STRATUM and args.methods != list(DEFAULT_METHODS):
             parser.error("--mixed_diversity applies to the metrics and combined only")
-        args.methods = [method for method in args.methods if method not in per_stratum]
+        args.methods = [method for method in args.methods if method not in PER_STRATUM]
     set_num_threads(min(args.threads, get_num_threads()))
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if args.with_unnatural and args.dataset not in UNNATURAL_DATASETS:
@@ -1385,6 +1452,7 @@ def main():
                      args.with_unnatural)
     features = Features(pool["prompt"].tolist(), args.cache_dir / cd.TAGGER / args.dataset,
                         args.num_proc)
+    features.prepare(set().union(*map(embeddings_of, pending)))
     lengths = np.asarray([len(words) for words in features.words])
     if args.length_bins:
         by = pool["stratum"].to_numpy() if args.length_by_stratum else None
@@ -1435,12 +1503,10 @@ def main():
             raise SystemExit(f"{method}: {len(set(selected))} rows, strata {counts.tolist()}")
         subset = pool.iloc[selected].rename_axis("row").reset_index().assign(
             order=orders, score=scores)
-        path = paths[method]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        subset[["row", "stratum", "order", "score", *pool.columns.drop("stratum")]].to_csv(
-            path.with_name(path.name + ".tmp"), index=False)
-        path.with_name(path.name + ".tmp").replace(path)
-        print(f"{method}: {time.time() - start:.0f}s; saved {path}", flush=True)
+        columns = ["row", "stratum", "order", "score", *pool.columns.drop("stratum")]
+        cd.replace_atomically(paths[method],
+                              lambda temporary: subset[columns].to_csv(temporary, index=False))
+        print(f"{method}: {time.time() - start:.0f}s; saved {paths[method]}", flush=True)
 
 
 if __name__ == "__main__":
