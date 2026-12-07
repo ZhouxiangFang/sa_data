@@ -265,6 +265,115 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(len(scores), 30)
 
 
+class HybridTests(unittest.TestCase):
+    def setUp(self):
+        self.strata = sd.Strata(["vanilla"] * 70 + ["adversarial"] * 30)
+        self.features = FakeFeatures(100)
+
+    def test_cluster_quotas_are_the_kmeans_baselines_counts(self):
+        x = self.features.x
+        for seed, initial, quota, clusters in ((0, [0, 1, 2, 3], 30, 4), (1, [], 25, 3),
+                                               (2, list(range(0, 40, 4)), 40, 6),
+                                               (3, [5, 9], 90, 8)):
+            with self.subTest(seed=seed):
+                labels = sd.KMeans(n_clusters=clusters, n_init=10,
+                                   random_state=seed).fit_predict(x)
+                selected, _ = sd.kmeans_select(x, initial, quota, clusters, seed,
+                                               np.random.default_rng(seed))
+                np.testing.assert_array_equal(
+                    sd.cluster_quotas(labels, initial, quota, clusters),
+                    np.bincount(labels[selected], minlength=clusters))
+
+    def test_shortlist_scores_the_semantic_top_fraction_by_the_surface(self):
+        class Fixed:
+            def __init__(self, values):
+                self.values, self.added = np.asarray(values, dtype=float), []
+
+            def add(self, i):
+                self.added.append(i)
+
+            def scores(self, rows):
+                return self.values[rows]
+
+        first = Fixed([0.9, 0.1, 0.5, np.nan, 0.5, 0.7, 0.2, 0.3, 0.4, 0.6])
+        second = Fixed(np.arange(10.0))
+        objective = sd.Shortlist(first, second, 0.3)
+        objective.add(4)
+        self.assertEqual((first.added, second.added), ([4], [4]))
+        # The top 3 by the first: rows 0 (0.9), 5 (0.7), 9 (0.6).
+        got = objective.scores(np.arange(10))
+        np.testing.assert_array_equal(np.flatnonzero(np.isfinite(got)), [0, 5, 9])
+        np.testing.assert_array_equal(got[[0, 5, 9]], [0.0, 5.0, 9.0])
+        # Ties go to the lower row; at least one candidate is kept.
+        self.assertEqual(np.flatnonzero(np.isfinite(objective.scores(np.array([2, 4]))))
+                         .tolist(), [0])
+
+    def test_local_maps_pool_rows_to_the_stratum(self):
+        recorded = mock.Mock()
+        recorded.scores.side_effect = lambda rows: rows
+        objective = sd.Local(recorded, np.array([3, 7, 8, 20]))
+        objective.add(8)
+        recorded.add.assert_called_once_with(2)
+        self.assertEqual(objective.scores([20, 3]).tolist(), [3, 0])
+
+    def test_hybrids_fill_each_stratum_by_the_surface_metric(self):
+        initial = self.strata.initial(12, 43)
+        self.assertEqual(len(sd.HYBRIDS), 14)
+        for name, (semantic, mode, surface) in sd.HYBRIDS.items():
+            with self.subTest(name=name), \
+                    mock.patch.object(sd.cd, "EXAMPLES_PER_CLUSTER", 5), \
+                    mock.patch.object(sd, "build_objective", wraps=sd.build_objective) as spy:
+                selected, scores, orders = sd.select(name, self.features, initial, 30,
+                                                     self.strata, 43, 20, DEVICE)
+                self.assertEqual({call.args[0] for call in spy.call_args_list}, {surface})
+                self.assertEqual(sorted(row for row, order in zip(selected, orders)
+                                        if not order), sorted(initial))
+                self.assertEqual(len(set(selected)), 30)
+                self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
+                added = [score for score, order in zip(scores, orders) if order]
+                if mode == "rank":
+                    self.assertTrue(all(0 < score <= 1 for score in added))
+                elif mode == "surface_top10":  # the semantic objective's score
+                    self.assertTrue(np.isfinite(added).all())
+                else:  # the stratum's surface metric after the last row
+                    _, reference = sd.build_objective(surface, self.features, 30, 43, DEVICE)
+                    rows = self.strata.rows(1)
+                    self.assertAlmostEqual(scores[-1], reference(
+                        [row for row in selected if row in set(rows)]))
+
+    def test_kmeans_hybrid_keeps_the_kmeans_baselines_rows_per_cluster(self):
+        initial = self.strata.initial(12, 43)
+        with mock.patch.object(sd.cd, "EXAMPLES_PER_CLUSTER", 5):
+            baseline = sd.select("kmeans", self.features, initial, 30, self.strata, 43, None,
+                                 DEVICE)[0]
+            hybrid = sd.select("kmeans_knn_3", self.features, initial, 30, self.strata, 43, 20,
+                               DEVICE)[0]
+        self.assertNotEqual(sorted(baseline), sorted(hybrid))
+        for stratum, quota in enumerate(self.strata.quotas(30)):
+            rows = self.strata.rows(stratum)
+            clusters = max(1, quota // 5)
+            labels = sd.KMeans(n_clusters=clusters, n_init=10, random_state=43).fit_predict(
+                self.features.x[rows])
+            count = lambda chosen: np.bincount(labels[np.searchsorted(
+                rows, [row for row in chosen if row in set(rows)])], minlength=clusters)
+            np.testing.assert_array_equal(count(hybrid), count(baseline))
+
+    def test_surface_first_shortlists_by_the_surface_metric(self):
+        self.assertEqual(sd.HYBRIDS["knn_3_top10_qdit"],
+                         ("qdit", "surface_top10", "structural_knn_cosine_3"))
+        initial = self.strata.initial(12, 43)
+        with mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as spy:
+            sd.select("knn_3_top10_novelselect", self.features, initial, 30, self.strata, 43,
+                      20, DEVICE)
+        first, second, fraction = spy.call_args.args
+        self.assertIsInstance(first, sd.KnnCosine)
+        self.assertIsInstance(second.objective, sd.NovelSelect)
+        self.assertEqual(fraction, 0.1)
+
+    def test_hybrids_are_named_only(self):
+        self.assertFalse(set(sd.HYBRIDS) & set(sd.DEFAULT_METHODS))
+
+
 class PoolTests(unittest.TestCase):
     def test_test_prompts_and_long_prompts_leave_and_repeats_stay(self):
         rows = pd.DataFrame({"prompt": ["a", "a", "Test  Prompt", "b" * 50, "c"],
