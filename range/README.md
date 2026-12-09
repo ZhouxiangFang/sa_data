@@ -28,12 +28,16 @@ eligible rows and on the random / evenly baselines (2,500 examples, harmful:beni
 500 harmful, 1,000 WildJailbreak vanilla benign, 1,000 `data/git_data_20k.csv`), evaluates them
 (`eval.py`: harm on six test sets (HarmBench since 2026-12-08), XSTest-safe + OR-Bench-Hard-1k
 overrefusal, IFEval + IFBench prompt-loose), scores the diversity of each harmful sample
-(`calculate_diversity.py`: 12 metrics, two embedders) and correlates it with the harmful score
+(`calculate_diversity.py`, two embedders: by default HD-D, Distinct-2, POS Self-BLEU-5, POS
+Distinct-5, text-embedding Vendi, DistSum and NovelSum, POS-embedding KNN-3; the others only with
+`--with_metrics`) and correlates it with the harmful score
 (`correlate_diversity.py`).
 
 **Stage 2** (`--selected DATASET`) first selects 500-row subsets from WildGuardMix, WildJailbreak,
 Nemotron-SFT-Safety-v2 or `merged` (the default four), or ALERT-DPO or ReSA (its final answers,
-without the reasoning), with the 12 metrics and six baselines (`select_data.py`).
+without the reasoning), with 7 metrics and six baselines by default (`select_data.py`; semantic
+cluster inertia, POS Self-BLEU-4, POS Distinct-6, POS-embedding Vendi, POS KNN-1 and the combined
+methods only via `--abbrs`).
 Vanilla and adversarial rows are never mixed: each subset keeps their natural shares, and each
 stratum is selected on its own (a metric's greedy step draws a fresh pool of 5,000 unselected rows
 of the stratum and scores the metric on that stratum's selected rows only). A CPU follow-up job then reruns

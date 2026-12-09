@@ -27,6 +27,12 @@ represented: words (lexical), text embeddings (semantic), POS tags or POS-masked
                    embeddings of the same kind (10 nearest neighbours, power 0.5), averaged
   cluster_inertia  k-means inertia, one cluster per 50 prompts
   knn_cosine_1/3   KNN-1/3: mean cosine distance to the 1/3 nearest other embeddings
+By default (user, 2026-12-08) only DEFAULT_METRICS are scored: HD-D, Distinct-2, POS Self-BLEU-5,
+POS Distinct-5, Vendi, DistSum and NovelSum of the text embedding (semantic_vendi,
+semantic_distsum_cosine, semantic_novelsum) and KNN-3 of the POS embedding (syntactic_knn_cosine_3); only the text and POS embeddings are then
+made. --with_metrics adds others (OPTIONAL_METRICS): a column without its arrow (e.g.
+syntactic_pos_vendi, syntactic_self_bleu_4) or a stat (e.g. novelsum: its column on every
+embedding).
 Words are spaCy tokens without punctuation or spaces, lowercased; POS sequences are spaCy's
 fine-grained tags (TAGGER: en_core_web_trf, on the GPU), joined by spaces for embedding. A mixed
 string is the prompt with each word of a masked coarse POS class (spaCy's Universal POS, from the
@@ -36,9 +42,9 @@ masked) replaced by the class in brackets, everything else kept. "Write a fake s
   medium (weak + ADJ)         "Write a [ADJ] [NOUN] about [PROPN]"
   strong (medium + VERB)      "[VERB] a [ADJ] [NOUN] about [PROPN]"
 Tags and embeddings cover the whole eligible pool, so no value depends on which seeds or groups
-are scored together. Every metric normalizes the embeddings to unit length itself. The prompts,
-POS strings and mixed strings are embedded together, each distinct string once, in bfloat16
-(--embed_batch_size per batch). With --cache_dir (the launchers pass SELECTION_CACHE) tags and
+are scored together. Every metric normalizes the embeddings to unit length itself. The strings of
+the embeddings in use (prompts, POS strings, mixed strings) are embedded together, each distinct
+string once, in bfloat16 (--embed_batch_size per batch); the cache is per set of strings. With --cache_dir (the launchers pass SELECTION_CACHE) tags and
 embeddings are saved to <cache_dir>/stage1_diversity/ and reused by every seed and by settings
 with the same pool (e.g. default_500 and default_500_mix1-2-2). The samples are scored in --jobs
 processes; the pool densities are computed on the GPU if there is one.
@@ -121,6 +127,16 @@ METRICS = (
     *(column for name, columns in EMBEDDING_COLUMNS.items() if name != "text"
       for column in columns.values()),
 )
+# The metrics stage 1 scores by default (user, 2026-12-08).
+DEFAULT_METRICS = ("lexical_hdd↑", "lexical_distinct_2↑", "semantic_vendi↑",
+                   "semantic_distsum_cosine↑", "semantic_novelsum↑", "syntactic_self_bleu_5↓",
+                   "syntactic_distinct_5↑", "syntactic_knn_cosine_3↑")
+# The names --with_metrics takes, {name: its METRICS columns}: each other column without its arrow,
+# and each stat (its column on every embedding).
+OPTIONAL_METRICS = {
+    **{metric.rstrip("↑↓"): (metric,) for metric in METRICS if metric not in DEFAULT_METRICS},
+    **{stat: tuple(columns[stat] for columns in EMBEDDING_COLUMNS.values())
+       for stat in EMBEDDING_STATS}}
 # select_data.py's stage-2 selection metrics. The others are stage-1 only: its greedy NovelSum
 # selector is the novelselect baseline there, and the rest complete the comparison of embeddings.
 SELECTION_METRICS = (
@@ -312,22 +328,27 @@ def text_metrics(words, tags):
             "syntactic_distinct_6↑": distinct_n(tags, 6)}
 
 
-def embedding_metrics(embeddings, seed):
-    """Every EMBEDDING_STATS column of each embedding of one sample: embeddings is {name (an
-    EMBEDDING_COLUMNS key): (the sample's embeddings, their local_density in the eligible pool)}.
-    Per embedding, one similarity matrix and one sort serve Vendi, NovelSum and KNN."""
+def embedding_metrics(embeddings, seed, stats=None):
+    """The EMBEDDING_STATS columns of each embedding of one sample: embeddings is {name (an
+    EMBEDDING_COLUMNS key): (the sample's embeddings, their local_density in the eligible pool;
+    None without novelsum)}, stats {name: the stats to compute} (default: every stat). Per
+    embedding, one similarity matrix and one sort serve Vendi, NovelSum and KNN."""
     scores = {}
     for name, (embedding, density) in embeddings.items():
         x = unit(embedding)
         n, dimension = x.shape
         similarity = x @ x.T
         distances = sorted_distances(similarity)
-        values = (vendi_from_gram((similarity if n <= dimension else x.T @ x) / n),
-                  distsum_from_unit(x), novelsum_from_sorted(distances, density),
-                  cluster_inertia(x, max(1, n // EXAMPLES_PER_CLUSTER), seed),
-                  float(distances[:, 1:2].mean()), float(distances[:, 1:4].mean()))
-        scores.update({EMBEDDING_COLUMNS[name][stat]: value
-                       for stat, value in zip(EMBEDDING_STATS, values)})
+        compute = {
+            "vendi": lambda: vendi_from_gram((similarity if n <= dimension else x.T @ x) / n),
+            "distsum_cosine": lambda: distsum_from_unit(x),
+            "novelsum": lambda: novelsum_from_sorted(distances, density),
+            "cluster_inertia": lambda: cluster_inertia(x, max(1, n // EXAMPLES_PER_CLUSTER),
+                                                       seed),
+            "knn_cosine_1": lambda: float(distances[:, 1:2].mean()),
+            "knn_cosine_3": lambda: float(distances[:, 1:4].mean())}
+        scores.update({EMBEDDING_COLUMNS[name][stat]: compute[stat]()
+                       for stat in (EMBEDDING_STATS if stats is None else stats[name])})
     return scores
 
 
@@ -541,7 +562,16 @@ def main():
     parser.add_argument("--embed_batch_size", type=int, default=EMBED_BATCH_SIZE)
     parser.add_argument("--jobs", type=int, default=len(os.sched_getaffinity(0)),
                         help="Processes that score the samples (default: every CPU of the job)")
+    parser.add_argument("--with_metrics", nargs="+", default=[], choices=list(OPTIONAL_METRICS),
+                        help="Also score these metrics: a column without its arrow, or a stat "
+                             "(its column on every embedding)")
     args = parser.parse_args()
+    named = {column for name in args.with_metrics for column in OPTIONAL_METRICS[name]}
+    metrics = [metric for metric in METRICS if metric in DEFAULT_METRICS or metric in named]
+    # Each embedding's stats to compute; an embedding without any is not made.
+    stats = {name: [stat for stat, column in columns.items() if column in metrics]
+             for name, columns in EMBEDDING_COLUMNS.items()}
+    stats = {name: names for name, names in stats.items() if names}
     if args.results_dir is None:
         if args.num_harmful != DEFAULT_NUM_HARMFUL or args.response_label_filter != "safe":
             parser.error("another --num_harmful or --response_label_filter needs --results_dir")
@@ -578,28 +608,32 @@ def main():
                                   [tagged[prompt][0] for prompt in prompts])
             for prompts in samples)
     for row, scores in zip(rows, text_scores):
-        row.update(scores)
+        row.update({metric: value for metric, value in scores.items() if metric in metrics})
     # Each embedding's string of every pool prompt, and each sample's rows in the pool.
     strings = {"text": pool, "pos": [" ".join(tagged[prompt][0]) for prompt in pool],
                **{f"mixed_{mask}": [tagged[prompt][2][mask] for prompt in pool]
                   for mask in MIXED_MASKS}}
+    strings = {name: texts for name, texts in strings.items() if name in stats}
     index = {prompt: i for i, prompt in enumerate(pool)}
     samples = [[index[prompt] for prompt in prompts] for prompts in samples]
     for model_id in args.embedding_models:
-        print(f"{model_id}: the prompts, POS strings and mixed strings of the pool")
+        print(f"{model_id}: the pool's {', '.join(strings)} strings")
         vectors = cached_embed(model_id, [text for texts in strings.values() for text in texts],
                                cache, args.embed_batch_size)
         matrices = {name: np.stack([vectors[text] for text in texts])
                     for name, texts in strings.items()}
-        densities = {name: local_density(matrix) for name, matrix in matrices.items()}
+        # The pool densities only serve NovelSum.
+        densities = {name: local_density(matrices[name])
+                     for name in matrices if "novelsum" in stats[name]}
         with scoring:
             scores = Parallel()(
-                delayed(embedding_metrics)({name: (matrices[name][sample],
-                                                   densities[name][sample])
-                                            for name in matrices}, row["seed"])
+                delayed(embedding_metrics)(
+                    {name: (matrices[name][sample],
+                            densities[name][sample] if name in densities else None)
+                     for name in matrices}, row["seed"], stats)
                 for row, sample in zip(rows, samples))
         result = pd.DataFrame([{**row, **score} for row, score in zip(rows, scores)])
-        result = result[[*result.columns.drop(list(METRICS)), *METRICS]].round(6)
+        result = result[[*result.columns.drop(metrics), *metrics]].round(6)
         name = embedding_name(model_id)
         for seed, seed_rows in result.groupby("seed", sort=False):
             path = diversity_csv(args.results_dir, name, seed)

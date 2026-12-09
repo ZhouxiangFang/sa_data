@@ -35,7 +35,10 @@ natural share (largest remainders), selected from that stratum alone by every me
 method starts from the same --init_size random rows (the same shares; --seed).
 
 Methods (--methods; default all but qdit, kcenter_greedy and novelselect over the whole stratum,
-which their _5k versions replace since 2026-11-29; the 600-row seed-43 runs have both):
+which their _5k versions replace since 2026-11-29 (the 600-row seed-43 runs have both), and but
+the metrics in OPTIONAL_METRICS since 2026-12-08: semantic_cluster_inertia, syntactic_self_bleu_4,
+syntactic_distinct_6, syntactic_pos_vendi, syntactic_knn_cosine_1, and the combined methods, run only when --methods
+names them):
   metrics   lexical_hdd lexical_distinct_2 semantic_vendi semantic_distsum_cosine
             semantic_cluster_inertia syntactic_self_bleu_4 syntactic_self_bleu_5
             syntactic_distinct_5 syntactic_distinct_6 syntactic_pos_vendi
@@ -195,7 +198,11 @@ POOLED_SIZE = 5000
 POOLED_BASELINES = {f"{name}_{POOLED_SIZE // 1000}k": name
                     for name in ("qdit", "kcenter_greedy", "novelselect")}
 BASELINES += tuple(POOLED_BASELINES)
-DEFAULT_METHODS = METRICS + tuple(COMBINED) + tuple(
+# Metrics not in the default --methods (since 2026-12-08), run only when --methods names them.
+OPTIONAL_METRICS = ("semantic_cluster_inertia", "syntactic_self_bleu_4", "syntactic_distinct_6",
+                    "syntactic_pos_vendi", "syntactic_knn_cosine_1")
+# The combined methods are not in it either (since 2026-12-08).
+DEFAULT_METHODS = tuple(name for name in METRICS if name not in OPTIONAL_METRICS) + tuple(
     name for name in BASELINES if name not in POOLED_BASELINES.values())
 # Controls: random rows with the prompt lengths of a metric's subset (not in the defaults).
 LENGTH_MATCHED = {f"length_matched_{method}": method for method in METRICS + tuple(COMBINED)}

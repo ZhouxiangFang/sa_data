@@ -226,15 +226,19 @@ def plot_correlations(values, title, path, folders):
 def plot_embeddings(values, title, path, folders):
     """values: index (setting, metric), columns: the seeds. One panel per setting; per metric of
     EMBEDDING_STATS, one bar per embedding: mean over seeds, whiskers ±1 SD, value labelled (a
-    metric not scored on an embedding: no bar). Returns the plotted numbers."""
+    metric not scored on an embedding: no bar; a stat scored on none, e.g. one of
+    calculate_diversity's OPTIONAL_METRICS: no group). Returns the plotted numbers."""
     names = list(EMBEDDING_COLUMNS)
+    scored = set(values.index.get_level_values("metric"))
+    stats = [stat for stat in EMBEDDING_STATS
+             if any(EMBEDDING_COLUMNS[name][stat] in scored for name in names)]
     width = 0.84 / len(names)
-    x = np.arange(len(EMBEDDING_STATS))
+    x = np.arange(len(stats))
     fig, axes = setting_panels((12, 3.6 * len(SETTINGS) + 1.5), folders)
     rows = []
     for ax, setting in zip(axes, SETTINGS):
         for i, name in enumerate(names):
-            columns = [EMBEDDING_COLUMNS[name][stat] for stat in EMBEDDING_STATS]
+            columns = [EMBEDDING_COLUMNS[name][stat] for stat in stats]
             per_seed = values.loc[setting].reindex(columns)
             mean, sd = per_seed.mean(axis=1), per_seed.std(axis=1)
             position = x - 0.42 + width * (i + 0.5)
@@ -252,12 +256,12 @@ def plot_embeddings(values, title, path, folders):
             rows += [{"setting": setting, "metric": STAT_LABELS[stat],
                       "embedding": EMBEDDING_LABELS[name], "column": column, "mean": m, "sd": d,
                       **{f"seed{seed}": v for seed, v in per_seed.loc[column].items()}}
-                     for stat, column, m, d in zip(EMBEDDING_STATS, columns, mean, sd)]
+                     for stat, column, m, d in zip(stats, columns, mean, sd)]
         for i in range(1, len(x)):
             ax.axvline(i - 0.5, color=GRID, linewidth=1, zorder=0)
     axes[0].set_ylim(min(-1.15, np.nanmin(values.values) - 0.15),
                      max(0.25, np.nanmax(values.values) + 0.25))
-    axes[-1].set_xticks(x, [STAT_LABELS[stat] for stat in EMBEDDING_STATS], fontsize=10.5,
+    axes[-1].set_xticks(x, [STAT_LABELS[stat] for stat in stats], fontsize=10.5,
                         color=INK)
     axes[-1].set_xlim(-0.5, len(x) - 0.5)
     axes[0].legend(handles=[Patch(color=EMBEDDING_COLORS[name],

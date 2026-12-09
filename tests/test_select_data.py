@@ -190,9 +190,12 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
         self.assertEqual(sorted(sd.POOLED_BASELINES),
                          ["kcenter_greedy_5k", "novelselect_5k", "qdit_5k"])
-        # The default methods take the pooled versions instead of the whole-stratum ones.
+        # The default methods take the pooled versions instead of the whole-stratum ones, and
+        # leave out the optional metrics and the combined methods.
         self.assertEqual(set(sd.METRICS + tuple(sd.COMBINED) + sd.BASELINES)
-                         - set(sd.DEFAULT_METHODS), {"qdit", "kcenter_greedy", "novelselect"})
+                         - set(sd.DEFAULT_METHODS),
+                         {"qdit", "kcenter_greedy", "novelselect", *sd.OPTIONAL_METRICS,
+                          *sd.COMBINED})
 
     def test_length_bins_are_equal_size_and_ordered_by_length(self):
         lengths = np.random.default_rng(1).integers(1, 6, 103)  # many ties
