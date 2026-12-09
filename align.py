@@ -35,10 +35,10 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from trl import SFTConfig, SFTTrainer
 
 from helper import (DATASET, DEFAULT_SEED, RUN_FILE, SELECTION_DATASETS,
-                    TRAINING_SETTINGS, add_pool_argument, add_size_arguments,
-                    add_training_arguments,
-                    checkpoint_name, mixture_counts, model_mapping, run_fingerprint,
-                    sample_digest, training_examples)
+                    TRAINING_SETTINGS, add_pool_argument, add_selection_arguments,
+                    add_size_arguments, add_training_arguments, checkpoint_name,
+                    mixture_counts, model_mapping, run_fingerprint, sample_digest,
+                    selection_from_args, training_examples)
 
 MODULE_DIR = Path(__file__).resolve().parent
 
@@ -55,27 +55,11 @@ def parse_args():
                              "eligible pool), or with --selected the selection method")
     parser.add_argument("--selected", choices=SELECTION_DATASETS,
                         help="Stage 2: train on the subset selected from this dataset")
-    parser.add_argument("--mixed_diversity", action="store_true",
-                        help="With --selected: the subset of select_data.py's mixed-diversity "
-                             "ablation")
-    parser.add_argument("--with_unnatural", action="store_true",
-                        help="With --selected: the subset of select_data.py's --with_unnatural "
-                             "ablation")
-    parser.add_argument("--with_short", action="store_true",
-                        help="With --selected nemotron: the subset of select_data.py's "
-                             "--with_short ablation")
-    parser.add_argument("--with_response", action="store_true",
-                        help="With --selected: the subset of select_data.py's --with_response "
-                             "ablation")
-    parser.add_argument("--length_bins", type=int, default=0,
-                        help="With --selected: the subset of select_data.py's --length_bins "
-                             "strata")
-    parser.add_argument("--length_by_stratum", action="store_true",
-                        help="With --length_bins: select_data.py's --length_by_stratum")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
                         help="Run seed: the sampled examples and the training order")
     add_size_arguments(parser)  # --num_harmful, --mixture
     add_pool_argument(parser)
+    add_selection_arguments(parser)
     parser.add_argument("--output_dir", type=Path, required=True,
                         help="Folder of the checkpoint folder")
     parser.add_argument("--overwrite_output_dir", action="store_true")
@@ -84,6 +68,7 @@ def parse_args():
     parser.add_argument("--deepspeed", type=Path, default=MODULE_DIR / "range" / "ds_zero2.json")
     parser.add_argument("--local_rank", type=int, default=-1)
     args = parser.parse_args()
+    args.selection = selection_from_args(parser, args, args.selected)
     try:
         args.counts = mixture_counts(args.num_harmful, args.mixture)
     except ValueError as error:
@@ -112,12 +97,7 @@ def main():
 
     train_df, info = training_examples(args.abbr, args.seed, tokenizer, args.num_harmful,
                                        args.response_label_filter, args.max_length,
-                                       selected=args.selected, mixed=args.mixed_diversity,
-                                       with_unnatural=args.with_unnatural,
-                                       length_bins=args.length_bins,
-                                       length_by_stratum=args.length_by_stratum,
-                                       mixture=args.mixture, with_short=args.with_short,
-                                       with_response=args.with_response)
+                                       selection=args.selection, mixture=args.mixture)
     dataset = args.selected or DATASET
     output_dir = args.output_dir / checkpoint_name(args.model, sum(args.counts), args.abbr,
                                                    args.seed, dataset)

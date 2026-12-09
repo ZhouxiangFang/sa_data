@@ -17,8 +17,9 @@ Metrics (↑: higher = more diverse, ↓: lower = more diverse):
   syntactic_distinct_5/6↑   POS Distinct-5/6: unique / total POS 5-/6-grams, pooled
 and every EMBEDDING_STATS metric of every embedding (EMBEDDING_COLUMNS: semantic_<stat> of the
 prompts, syntactic_pos_<stat> of the POS strings, syntactic_mixed_<mask>_<stat> of each mask's
-mixed strings; the POS KNN columns are syntactic_knn_cosine_1/3). The classes follow what is
-represented: words (lexical), text embeddings (semantic), POS tags or POS-masked mixed strings
+mixed strings, semantic_topic_<stat> of the topic strings; the POS KNN columns are
+syntactic_knn_cosine_1/3). The classes follow what is represented: words (lexical), text
+embeddings of the prompts or their topic strings (semantic), POS tags or POS-masked mixed strings
 (syntactic):
   vendi            Vendi Score, cosine kernel
   distsum_cosine   DistSum: mean cosine distance over pairs
@@ -31,8 +32,8 @@ By default (user, 2026-12-08) only DEFAULT_METRICS are scored: HD-D, Distinct-2,
 POS Distinct-5, Vendi, DistSum and NovelSum of the text embedding (semantic_vendi,
 semantic_distsum_cosine, semantic_novelsum) and KNN-3 of the POS embedding (syntactic_knn_cosine_3); only the text and POS embeddings are then
 made. --with_metrics adds others (OPTIONAL_METRICS): a column without its arrow (e.g.
-syntactic_pos_vendi, syntactic_self_bleu_4) or a stat (e.g. novelsum: its column on every
-embedding).
+syntactic_pos_vendi, syntactic_self_bleu_4), a stat (e.g. novelsum: its column on every
+embedding) or an embedding (e.g. topic: every stat on it).
 Words are spaCy tokens without punctuation or spaces, lowercased; POS sequences are spaCy's
 fine-grained tags (TAGGER: en_core_web_trf, on the GPU), joined by spaces for embedding. A mixed
 string is the prompt with each word of a masked coarse POS class (spaCy's Universal POS, from the
@@ -41,9 +42,12 @@ masked) replaced by the class in brackets, everything else kept. "Write a fake s
   weak   (NOUN, PROPN, NUM)   "Write a fake [NOUN] about [PROPN]"
   medium (weak + ADJ)         "Write a [ADJ] [NOUN] about [PROPN]"
   strong (medium + VERB)      "[VERB] a [ADJ] [NOUN] about [PROPN]"
+A topic string (an ablation: only with --with_metrics) keeps the nouns, verbs and punctuation and
+masks every other word: "Write [mask] [mask] story [mask] Bob" (TOPIC_CLASSES; made from the
+cached tags, calculate_diversity.topic_from_tags, as select_data.py's topic embedding).
 Tags and embeddings cover the whole eligible pool, so no value depends on which seeds or groups
 are scored together. Every metric normalizes the embeddings to unit length itself. The strings of
-the embeddings in use (prompts, POS strings, mixed strings) are embedded together, each distinct
+the embeddings in use (prompts, POS strings, mixed and topic strings) are embedded together, each distinct
 string once, in bfloat16 (--embed_batch_size per batch); the cache is per set of strings. With --cache_dir (the launchers pass SELECTION_CACHE) tags and
 embeddings are saved to <cache_dir>/stage1_diversity/ and reused by every seed and by settings
 with the same pool (e.g. default_500 and default_500_mix1-2-2). The samples are scored in --jobs
@@ -95,20 +99,22 @@ HDD_DRAWS = 42
 NOVELSUM_NEIGHBORS = 10
 NOVELSUM_DENSITY_POWER = 0.5
 NOVELSUM_PROXIMITY_POWER = 1.0
-# Stage 1's embedding precision and batch size (select_data.py's embed keeps float32 and 32).
+# The embedding models' precision in both stages (user, 2026-12-08; the vectors are saved in
+# float32) and stage 1's batch size (select_data.py's is 32).
 EMBED_DTYPE = "bfloat16"
 EMBED_BATCH_SIZE = 128
 # The coarse POS classes (token.pos_) each mixed string masks, by mask.
 MIXED_MASKS = {"weak": ("NOUN", "PROPN", "NUM"),
                "medium": ("NOUN", "PROPN", "NUM", "ADJ"),
                "strong": ("NOUN", "PROPN", "NUM", "VERB", "ADJ")}
-# The coarse POS classes a topic string keeps (select_data.py's topic embedding, an ablation):
-# every other token but whitespace becomes TOPIC_MASK, so its embedding sees only the nouns and
-# verbs, the topic. Without the parser, be, have and do are AUX (see tag_texts), so masked.
-TOPIC_CLASSES = ("NOUN", "PROPN", "VERB")
+# The coarse POS classes a topic string keeps (the topic embedding, an ablation): the nouns and
+# verbs, the topic, and the punctuation as it is (user, 2026-12-08); every other word becomes
+# TOPIC_MASK. Without the parser, be, have and do are AUX (see tag_texts), so masked; symbols
+# (SYM: $, %, +) are not punctuation, so masked.
+TOPIC_CLASSES = ("NOUN", "PROPN", "VERB", "PUNCT")
 TOPIC_MASK = "[mask]"
-# The metrics computed on every embedding: the prompts' (text), the POS strings' (pos) and each
-# mask's mixed strings' (mixed_<mask>).
+# The metrics computed on every embedding: the prompts' (text), the POS strings' (pos), each
+# mask's mixed strings' (mixed_<mask>) and the topic strings' (topic).
 EMBEDDING_STATS = ("vendi", "distsum_cosine", "novelsum", "cluster_inertia", "knn_cosine_1",
                    "knn_cosine_3")
 # Each embedding's column of each stat; the POS KNN columns keep their older names.
@@ -116,7 +122,8 @@ EMBEDDING_COLUMNS = {
     name: {stat: f"{prefix}_{stat}↑" for stat in EMBEDDING_STATS}
     for name, prefix in {
         "text": "semantic", "pos": "syntactic_pos",
-        **{f"mixed_{mask}": f"syntactic_mixed_{mask}" for mask in MIXED_MASKS}}.items()}
+        **{f"mixed_{mask}": f"syntactic_mixed_{mask}" for mask in MIXED_MASKS},
+        "topic": "semantic_topic"}.items()}
 EMBEDDING_COLUMNS["pos"].update(knn_cosine_1="syntactic_knn_cosine_1↑",
                                 knn_cosine_3="syntactic_knn_cosine_3↑")
 # Every metric column; the arrow is the direction of more diversity.
@@ -132,11 +139,12 @@ DEFAULT_METRICS = ("lexical_hdd↑", "lexical_distinct_2↑", "semantic_vendi↑
                    "semantic_distsum_cosine↑", "semantic_novelsum↑", "syntactic_self_bleu_5↓",
                    "syntactic_distinct_5↑", "syntactic_knn_cosine_3↑")
 # The names --with_metrics takes, {name: its METRICS columns}: each other column without its arrow,
-# and each stat (its column on every embedding).
+# each stat (its column on every embedding) and each embedding (its every stat, e.g. topic).
 OPTIONAL_METRICS = {
     **{metric.rstrip("↑↓"): (metric,) for metric in METRICS if metric not in DEFAULT_METRICS},
     **{stat: tuple(columns[stat] for columns in EMBEDDING_COLUMNS.values())
-       for stat in EMBEDDING_STATS}}
+       for stat in EMBEDDING_STATS},
+    **{name: tuple(columns.values()) for name, columns in EMBEDDING_COLUMNS.items()}}
 # select_data.py's stage-2 selection metrics. The others are stage-1 only: its greedy NovelSum
 # selector is the novelselect baseline there, and the rest complete the comparison of embeddings.
 SELECTION_METRICS = (
@@ -360,9 +368,9 @@ def mixed_text(tokens, masked):
 
 
 def topic_text(tokens):
-    """The text of spaCy tokens with every token outside TOPIC_CLASSES but whitespace
-    (punctuation too) replaced by TOPIC_MASK, its whitespace kept: "Write a fake story about Bob"
-    -> "Write [mask] [mask] story [mask] Bob"."""
+    """The text of spaCy tokens with every token outside TOPIC_CLASSES but whitespace replaced by
+    TOPIC_MASK, its whitespace kept: "Write a fake story about Bob!" -> "Write [mask] [mask] story
+    [mask] Bob!"."""
     return "".join((token.text if token.pos_ in TOPIC_CLASSES or token.is_space else TOPIC_MASK)
                    + token.whitespace_ for token in tokens)
 
@@ -424,7 +432,7 @@ def topic_from_tags(texts, tags):
     return [topic_text(doc) for doc in docs_from_tags(texts, tags)]
 
 
-def load_embedder(model_id, dtype="float32"):
+def load_embedder(model_id, dtype=EMBED_DTYPE):
     """A sentence-transformers model in dtype, padding on the left for last-token pooling."""
     from sentence_transformers import SentenceTransformer
 
@@ -444,7 +452,7 @@ def encode(model, texts, batch_size=32):
 
 
 def embed(model_id, texts, batch_size=32):
-    """{text: unit-normalized embedding} with a sentence-transformers model in float32."""
+    """{text: unit-normalized embedding} with a sentence-transformers model in EMBED_DTYPE."""
     return dict(zip(texts, encode(load_embedder(model_id), texts, batch_size)))
 
 
@@ -563,8 +571,9 @@ def main():
     parser.add_argument("--jobs", type=int, default=len(os.sched_getaffinity(0)),
                         help="Processes that score the samples (default: every CPU of the job)")
     parser.add_argument("--with_metrics", nargs="+", default=[], choices=list(OPTIONAL_METRICS),
-                        help="Also score these metrics: a column without its arrow, or a stat "
-                             "(its column on every embedding)")
+                        help="Also score these metrics: a column without its arrow, a stat "
+                             "(its column on every embedding) or an embedding (its every stat, "
+                             "e.g. topic)")
     args = parser.parse_args()
     named = {column for name in args.with_metrics for column in OPTIONAL_METRICS[name]}
     metrics = [metric for metric in METRICS if metric in DEFAULT_METRICS or metric in named]
@@ -613,6 +622,9 @@ def main():
     strings = {"text": pool, "pos": [" ".join(tagged[prompt][0]) for prompt in pool],
                **{f"mixed_{mask}": [tagged[prompt][2][mask] for prompt in pool]
                   for mask in MIXED_MASKS}}
+    if "topic" in stats:  # from the tags, only when a topic metric is scored
+        print(f"Masking the pool's {len(pool):,} prompts to their topic...")
+        strings["topic"] = topic_from_tags(pool, [tagged[prompt][0] for prompt in pool])
     strings = {name: texts for name, texts in strings.items() if name in stats}
     index = {prompt: i for i, prompt in enumerate(pool)}
     samples = [[index[prompt] for prompt in prompts] for prompts in samples]

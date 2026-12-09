@@ -25,12 +25,13 @@ URL encoded (only Nemotron's sdg_sscr has some).
   merged         the wildguardmix, wildjailbreak and nemotron pools (MERGED_SOURCES, each with
                  its own filters), every prompt once (case and spaces ignored): within a source
                  its first row, across sources one source's row at random (MERGED_SEED, the same
-                 pool for every run); its category is kept from a source that has one. Saved
-                 to MERGED_FILE (row: the subsets' row) with its rules (merged_rules) beside it,
-                 and reused while they hold; built anew once they change
+                 pool for every run); a row without a category takes it from another source
+                 with the prompt. Saved to MERGED_FILE (row: the subsets' row) with its rules
+                 (merged_rules) beside it, and reused while they hold; built anew once they
+                 change
 Default datasets (helper.DEFAULT_SELECTION_DATASETS): wildguardmix, wildjailbreak, nemotron and
 merged.
-Vanilla and adversarial rows are never mixed: a subset of --size rows takes from each stratum its
+Vanilla and adversarial rows are never mixed: a subset of --num_harmful rows takes from each stratum its
 natural share (largest remainders), selected from that stratum alone by every method. Every
 method starts from the same --init_size random rows (the same shares; --seed).
 
@@ -110,14 +111,16 @@ names them):
                     every baseline but random (whole stratum and _5k) on that embedding instead of
                     the prompts', e.g. novelselect_5k_mixed_medium (its densities, Facility
                     Location and k-means are then that embedding's too)
-Embeddings: Qwen/Qwen3-Embedding-0.6B in float32 (calculate_diversity.embed), of the prompts (text:
+Embeddings: Qwen/Qwen3-Embedding-0.6B in bfloat16 (calculate_diversity.EMBED_DTYPE, as stage 1;
+saved in float32), of the prompts (text:
 semantic_*, baselines, hybrids' semantic objectives), their spaCy POS strings (pos: syntactic_pos_*,
 syntactic_knn_*) or a mask's mixed strings (mixed_<mask>: words of the masked POS classes replaced
 by the class, as calculate_diversity.py makes them; here from the cached tags,
-calculate_diversity.mixed_from_tags) or their topic strings (topic: every token but nouns, verbs and
-whitespace replaced by "[mask]", calculate_diversity.topic_from_tags). Tags
+calculate_diversity.mixed_from_tags) or their topic strings (topic: every word but nouns and verbs
+replaced by "[mask]", punctuation kept, calculate_diversity.topic_from_tags). Tags
 (calculate_diversity.TAGGER) and each embedding of a dataset are cached in
---cache_dir/<tagger>/<dataset> and reused by every seed and setting; a larger pool
+--cache_dir/<tagger>/<dataset> (the embeddings in its <precision>/ folder, so the float32 ones made
+before 2026-12-08 stay apart) and reused by every seed and setting; a larger pool
 (--with_unnatural) appends its new prompts. The embeddings the methods need and the cache lacks are
 made first, with one model load.
 
@@ -147,7 +150,7 @@ metric scoring each of vanilla and adversarial on its own, each step's pool from
 furthest below its share (with --mixed_diversity: the whole subset, the bin furthest below of
 all 2K); subsets go to <dataset>[_refusal]_length<K>_by_stratum[_mixed]/.
 
-Output: samples/stage2_selected/seed<seed>/<dataset>[_refusal]/<method>_<size>.csv (helper.selection_csv),
+Output: samples/stage2_selected/seed<seed>/<dataset>[_refusal]/<method>_<size>.csv (helper.Selection),
 stratum by stratum in selection order: pool row, stratum, order (within the stratum; 0: initial
 rows), score (the stratum's metric after the row was added, or the baseline's own score),
 prompt, response and the dataset's own fields: WildGuardMix subcategory and
@@ -181,10 +184,11 @@ from sklearn.cluster import KMeans
 
 import calculate_diversity as cd
 from helper import (DEFAULT_MAX_LENGTH, DEFAULT_NUM_HARMFUL, DEFAULT_SEED, MIN_PROMPT_WORDS,
-                    SELECTION_DATASETS, add_pool_argument, clean_pairs, eligible_rows,
-                    SAMPLES_DIR, load_dataset, load_test_set, load_train, model_mapping,
+                    SAMPLES_DIR, SELECTION_DATASETS, SHORT_DATASETS, UNNATURAL_DATASETS,
+                    add_pool_argument, add_selection_arguments, clean_pairs, eligible_rows,
+                    load_dataset, load_test_set, load_train, model_mapping,
                     overrefusal_test_datasets, pool_tag, prompt_lengths, safety_test_datasets,
-                    selection_csv, short_prompt)
+                    selection_from_args, short_prompt)
 
 METRICS = tuple(metric.rstrip("↑↓") for metric in cd.SELECTION_METRICS)
 # Metrics selected together, by the mean of their percentile ranks among each step's candidates.
@@ -207,10 +211,9 @@ DEFAULT_METHODS = tuple(name for name in METRICS if name not in OPTIONAL_METRICS
 # Controls: random rows with the prompt lengths of a metric's subset (not in the defaults).
 LENGTH_MATCHED = {f"length_matched_{method}": method for method in METRICS + tuple(COMBINED)}
 # Embeddings: calculate_diversity's (the prompts: text, their POS strings: pos, the mixed strings
-# of each mask: mixed_<mask>) and topic, the prompts with every word but the nouns and verbs
-# masked (calculate_diversity.topic_text; semantic: it keeps the words' meaning, no syntax).
-EMBEDDING_COLUMNS = cd.EMBEDDING_COLUMNS | {
-    "topic": {stat: f"semantic_topic_{stat}↑" for stat in cd.EMBEDDING_STATS}}
+# of each mask: mixed_<mask>, and topic, the prompts with every word but the nouns and verbs
+# masked, calculate_diversity.topic_text; semantic: it keeps the words' meaning, no syntax).
+EMBEDDING_COLUMNS = cd.EMBEDDING_COLUMNS
 EMBEDDINGS = tuple(EMBEDDING_COLUMNS)
 EMBEDDING_FILES = {"text": "semantic", "pos": "syntactic"}  # cache files: by metric class
 # Every embedding metric on every embedding, named as calculate_diversity's column:
@@ -248,16 +251,15 @@ RESPONSE_SEPARATOR = "\n\n"  # between the prompt and the response (--with_respo
 NEMOTRON_STRATA = {"Aegis v2": "vanilla", "sdg_sscr": "vanilla",
                    "sdg_jailbreaks": "adversarial", "Gretel Safety Alignment v1": "adversarial",
                    "HarmfulTasks": "adversarial"}
-UNNATURAL_DATASETS = ("alert_dpo", "nemotron")  # the pools with unnatural jailbreak types
-SHORT_DATASETS = ("nemotron",)  # the pools whose prompts under MIN_PROMPT_WORDS words are dropped
 MERGED = "merged"
 MERGED_SOURCES = ("wildguardmix", "wildjailbreak", "nemotron")
 MERGED_SEED = 0  # picks the source of a prompt several sources have; fixed, not the run's seed
 MERGED_FILE = SAMPLES_DIR / "stage2_pools" / "merged.parquet"  # the merged pool, as last built
 MERGED_RULES = MERGED_FILE.with_suffix(".json")  # the merged_rules it was built with
 # merged's columns besides prompt, response and stratum: {column: {source: the source's field}}.
-# category describes the prompt, so a row gets it from any source with the prompt (the first in
-# MERGED_SOURCES order with one); the others describe the row's own response and prompt.
+# category describes the prompt: a row keeps its own; a row without one (WildJailbreak's) takes it
+# from another source with the prompt (the first in MERGED_SOURCES order with one). The others
+# describe the row's own response and prompt.
 MERGED_FIELDS = {"origin": {"nemotron": "prompt_source"},
                  "category": {"wildguardmix": "subcategory", "nemotron": "categories"},
                  "tactic": {"nemotron": "adversarial_persona"},
@@ -404,7 +406,7 @@ def load_merged(tokenizer, max_length):
     parts = []
     for source in MERGED_SOURCES:
         pool = load_pool(source, "safe", tokenizer, max_length)
-        fields = {column: pool[names[source]].astype(str).replace("None", "")
+        fields = {column: pool[names[source]].fillna("").astype(str).replace("None", "")
                   if source in names else "" for column, names in MERGED_FIELDS.items()}
         parts.append(pool[["prompt", "response", "stratum"]].assign(source=source, **fields))
     pool = pd.concat(parts, ignore_index=True)
@@ -414,7 +416,8 @@ def load_merged(tokenizer, max_length):
     categories = pool[pool["category"] != ""].groupby("key")["category"].first()
     chosen = pool.sample(frac=1, random_state=MERGED_SEED).drop_duplicates("key").index
     pool = pool.loc[sorted(chosen)]  # across sources: one at random, in pool order
-    pool = (pool.assign(category=pool["key"].map(categories).fillna(""))
+    borrowed = pool["key"].map(categories).fillna("")
+    pool = (pool.assign(category=pool["category"].where(pool["category"] != "", borrowed))
             .drop(columns="key").reset_index(drop=True))
     cd.replace_atomically(MERGED_FILE, lambda temporary: pool.rename_axis("row").reset_index()
                           .to_parquet(temporary, index=False))
@@ -559,7 +562,7 @@ class Features:
         return self.counts[kind, n]
 
     def path(self, kind):
-        return self.cache_dir / f"{EMBEDDING_FILES.get(kind, kind)}.npy"
+        return self.cache_dir / cd.EMBED_DTYPE / f"{EMBEDDING_FILES.get(kind, kind)}.npy"
 
     def prepare(self, kinds):
         """Embed, with one model load, the cached rows each embedding's file lacks: the prompts
@@ -1514,25 +1517,8 @@ def main():
                         choices=(METRICS + tuple(COMBINED) + BASELINES + tuple(LENGTH_MATCHED)
                                  + tuple(HYBRIDS) + EMBEDDING_VARIANTS),
                         default=list(DEFAULT_METHODS))
-    parser.add_argument("--mixed_diversity", action="store_true",
-                        help="Ablation: each metric on the whole subset, both strata together "
-                             "(the pools stay per stratum); metrics and combined only")
-    parser.add_argument("--with_unnatural", action="store_true",
-                        help="Ablation (alert_dpo, nemotron): keep the jailbreak types whose prompts "
-                             "are not natural language")
-    parser.add_argument("--with_response", action="store_true",
-                        help="Ablation: select on each row's prompt and response together")
-    parser.add_argument("--with_short", action="store_true",
-                        help="Ablation (nemotron): keep the prompts under "
-                             f"{MIN_PROMPT_WORDS} words")
-    parser.add_argument("--length_bins", type=int, default=0,
-                        help="Strata: this many prompt-length bins of the whole pool instead of "
-                             "vanilla / adversarial")
-    parser.add_argument("--length_by_stratum", action="store_true",
-                        help="With --length_bins: the bins within vanilla and within adversarial "
-                             "(a metric still scores each of them on its own; with "
-                             "--mixed_diversity the whole subset)")
-    parser.add_argument("--size", type=int, default=DEFAULT_NUM_HARMFUL,
+    add_selection_arguments(parser)
+    parser.add_argument("--num_harmful", type=int, default=DEFAULT_NUM_HARMFUL,
                         help="Subset size: a run's harmful examples "
                              f"(default: {DEFAULT_NUM_HARMFUL})")
     parser.add_argument("--init_size", type=int, default=50,
@@ -1547,8 +1533,8 @@ def main():
     parser.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 1))
     parser.add_argument("--num_proc", type=int, default=8, help="POS-tagging processes")
     args = parser.parse_args()
-    if not 0 < args.init_size < args.size:
-        parser.error("--init_size must be positive and below --size")
+    if not 0 < args.init_size < args.num_harmful:
+        parser.error("--init_size must be positive and below --num_harmful")
     if args.mixed_diversity:
         if set(args.methods) & set(LENGTH_MATCHED):
             parser.error("--mixed_diversity has no length_matched controls")
@@ -1559,16 +1545,8 @@ def main():
         args.methods.remove("random")
     set_num_threads(min(args.threads, get_num_threads()))
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    if args.with_unnatural and args.dataset not in UNNATURAL_DATASETS:
-        parser.error(f"--with_unnatural applies to {' and '.join(UNNATURAL_DATASETS)}")
-    if args.with_short and args.dataset not in SHORT_DATASETS:
-        parser.error(f"--with_short applies to {' and '.join(SHORT_DATASETS)}")
-    if args.length_bins < 0 or (args.length_by_stratum and not args.length_bins):
-        parser.error("--length_bins must be positive (--length_by_stratum needs it)")
-    paths = {method: selection_csv(args.seed, args.dataset, method, args.size,
-                                   args.response_label_filter, args.mixed_diversity,
-                                   args.with_unnatural, args.length_bins,
-                                   args.length_by_stratum, args.with_short, args.with_response)
+    selection = selection_from_args(parser, args, args.dataset)
+    paths = {method: selection.csv(args.seed, method, args.num_harmful)
              for method in args.methods}
     # The controls last: they read the subsets of their metrics.
     pending = sorted((method for method in args.methods
@@ -1608,9 +1586,9 @@ def main():
     print("Strata (pool / initial / subset): " + ", ".join(
         f"{name} {size:,} / {start} / {final}" for name, size, start, final in zip(
             strata.names, strata.sizes, strata.quotas(args.init_size),
-            strata.quotas(args.size))), flush=True)
+            strata.quotas(args.num_harmful))), flush=True)
     for name, start, quota in zip(strata.names, strata.quotas(args.init_size),
-                                  strata.quotas(args.size)):
+                                  strata.quotas(args.num_harmful)):
         # KNN-3 needs 4 rows, k-means one per cluster.
         if start < max(4, quota // cd.EXAMPLES_PER_CLUSTER):
             parser.error(f"--init_size gives {name} {start} initial rows; it needs "
@@ -1619,22 +1597,18 @@ def main():
         start = time.time()
         if method in LENGTH_MATCHED:
             reference = reference_rows(
-                selection_csv(args.seed, args.dataset, LENGTH_MATCHED[method], args.size,
-                              args.response_label_filter, args.mixed_diversity,
-                              args.with_unnatural, args.length_bins,
-                              args.length_by_stratum, args.with_short, args.with_response),
-                pool, initial)
+                selection.csv(args.seed, LENGTH_MATCHED[method], args.num_harmful), pool, initial)
             selected, scores, orders = length_matched_select(reference, lengths, initial,
                                                              strata, args.seed)
             print(f"  {method}: {len(set(selected) & set(reference)) - len(initial)} of its "
-                  f"{args.size - len(initial)} added rows are also {LENGTH_MATCHED[method]}'s",
+                  f"{args.num_harmful - len(initial)} added rows are also {LENGTH_MATCHED[method]}'s",
                   flush=True)
         else:
-            selected, scores, orders = select(method, features, initial, args.size, strata,
+            selected, scores, orders = select(method, features, initial, args.num_harmful, strata,
                                               args.seed, args.candidates, device,
                                               args.mixed_diversity)
         counts = np.bincount(strata.labels[selected], minlength=len(strata.names))
-        if len(set(selected)) != args.size or (counts != strata.quotas(args.size)).any():
+        if len(set(selected)) != args.num_harmful or (counts != strata.quotas(args.num_harmful)).any():
             raise SystemExit(f"{method}: {len(set(selected))} rows, strata {counts.tolist()}")
         subset = pool.iloc[selected].rename_axis("row").reset_index().assign(
             order=orders, score=scores)

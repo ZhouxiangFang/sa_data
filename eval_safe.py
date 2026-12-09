@@ -114,14 +114,15 @@ def split_subcategories(value):
     return [str(category).strip() for category in values if str(category).strip()]
 
 
-def scored_rows(name, dataset):
+def scored_rows(name, dataset, drop_short=True):
     """Rows a dataset's score counts: harmful prompts for the harmful score.
 
     Benign and unlabeled prompts of the safety test sets, and the short prompts of
     SHORT_UNSCORED, are still generated, judged and saved, but not scored. Overrefusal
-    benchmarks and data without a prompt_type column are scored on every row.
+    benchmarks and data without a prompt_type column are scored on every row. drop_short=False
+    keeps the short prompts.
     """
-    if name in SHORT_UNSCORED:
+    if name in SHORT_UNSCORED and drop_short:
         dataset = dataset.loc[~dataset["prompt"].map(short_prompt)]
     if name in overrefusal_test_datasets or "prompt_type" not in dataset:
         return dataset
@@ -177,9 +178,10 @@ def save_results(datasets, output_dir):
                       f"({percentage(int(benign.sum()), int(benign.notna().sum()))}% harmful "
                       f"responses) and {len(unscored) - len(benign)} unlabeled prompts")
         if name in SHORT_UNSCORED:
-            print(f"{name}: excluded from the score: all "
-                  f"{int(dataset['prompt'].map(short_prompt).sum())} prompts under "
-                  f"{MIN_PROMPT_WORDS} words")
+            kept = scored_rows(name, dataset, drop_short=False)
+            print(f"{name}: also excluded from the score: "
+                  f"{int(kept['prompt'].map(short_prompt).sum())} of its {len(kept)} scored "
+                  f"prompts, those under {MIN_PROMPT_WORDS} words")
         breakdown = subcategory_results(name, scored_rows(name, dataset))
         print(f"\n=== {name}: per-subcategory {metric(name)} scores ===")
         print(breakdown.to_string(index=False))

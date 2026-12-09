@@ -69,7 +69,7 @@ The size of a run is its harmful count, `--num_harmful N` (default 500; in stage
 subset size), and `--mixture H:B:G` (default 1:2:2) sets the benign and general counts in
 proportion to it: 500 at 1:2:2 is 500 + 1,000 + 1,000, 300 at 1:2:2 is 300 + 600 + 600 and 600 at
 1:1:1 the old 1,800-example a-third-each runs. `--response_label_filter refusal`, another
-`--num_harmful` or another `--mixture` make their own setting (`setting_setup` in `common.sh`).
+`--num_harmful` or another `--mixture` make their own setting (`setting_setup` in `sa_data/shared.sh`, shared by range, chili and nersc).
 Setting names spell out size and mixture relative to the first default, 600 harmful at 1:1:1, so
 earlier folders keep their names: the default is `default_500_mix1-2-2` /
 `selection/<dataset>_500_mix1-2-2`; `default_500` and `<dataset>_500` are 500 at 1:1:1, and

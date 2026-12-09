@@ -23,6 +23,7 @@ chili/run.sh --seed 43 --dry_run                       # stage 1: print the plan
 chili/run.sh --seed 43                                 # stage 1; rerun to resume
 chili/run.sh --seed 43 --selected wildjailbreak        # stage 2 on one dataset
 chili/run.sh --seed 43 --selected nemotron --with_unnatural   # stage 2 ablation
+chili/run.sh --seed 43 --selected merged --with_response    # stage 2 ablation
 tail -f ../log/chili/eval_<model>_<time>.log
 ```
 
@@ -50,7 +51,7 @@ Outputs (paths from `~/align`, as on range):
 - `results/`: scores only, one CSV per evaluated model (every metric with an `Avg` row).
   - `baselines/<model>.csv`: the official instruct and git20k starting models
   - `correlations/<setting>/` (stage 1) and
-    `selection/<dataset>[_refusal][_with_unnatural][_mixed]/` (stage 2)
+    `selection/<dataset>[_refusal][_with_unnatural][_with_short][_with_response][_mixed]/` (stage 2)
 - `$RESPONSES_ROOT` (default `/scratch/zf28/results/`, chili's local `/scratch`, not range's;
   passed as `eval.py --responses_root`): the same tree, the responses and per-subcategory
   breakdowns.

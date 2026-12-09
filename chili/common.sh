@@ -36,6 +36,8 @@ CHILI_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 SA_DIR=$(dirname -- "$CHILI_DIR")
 ROOT=$(dirname -- "$SA_DIR")
 export CHILI_DIR SA_DIR ROOT
+# The setting options and folders, shared by every cluster's launchers.
+source "$SA_DIR/shared.sh"
 CKPT_ROOT=${CKPT_ROOT:-/scratch/zf28/ckpts}
 RESPONSES_ROOT=${RESPONSES_ROOT:-/scratch/zf28/results}
 SELECTION_CACHE=${SELECTION_CACHE:-/scratch/zf28/selection_cache}
@@ -45,7 +47,7 @@ mkdir -p -- "$LOG_DIR"
 MAX_USED_MB=${MAX_USED_MB:-2000}
 POLL_SECONDS=${POLL_SECONDS:-10}
 JOB_ATTEMPTS=${JOB_ATTEMPTS:-2}
-EFFECTIVE_BATCH=${EFFECTIVE_BATCH:-32} MICRO_BATCH=${MICRO_BATCH:-1} LEARNING_RATE=${LEARNING_RATE:-1e-5}
+EFFECTIVE_BATCH=${EFFECTIVE_BATCH:-32} MICRO_BATCH=${MICRO_BATCH:-1} LEARNING_RATE=${LEARNING_RATE:-$DEFAULT_LEARNING_RATE}
 DS_CONFIG=${DS_CONFIG:-$CHILI_DIR/ds_zero3.json}
 DELETE_CKPTS=${DELETE_CKPTS:-0}
 OVERWRITE_STALE=${OVERWRITE_STALE:-0}
@@ -72,98 +74,6 @@ export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:Tr
 
 # Names one launch's logs and job lists; the PID keeps launches in the same second apart.
 STAMP=$(date +%Y%m%d_%H%M%S)_$$
-
-# add_values ARRAY VALUE...: appends comma- or space-separated values to the named array.
-add_values() {
-    local -n target=$1
-    local value
-    local -a parts
-    shift
-    for value; do
-        IFS=, read -ra parts <<< "$value"
-        target+=("${parts[@]}")
-    done
-}
-
-# gcd A B: greatest common divisor of two positive integers.
-gcd() {
-    local a=$1 b=$2 t
-    while (( b )); do t=$((a % b)) a=$b b=$t; done
-    echo "$a"
-}
-
-# setting_setup: the folders of a setting, exactly as range/common.sh's setting_setup (keep the two
-# in sync). From seed, response_label_filter (safe or refusal), selected (stage 2: the selection
-# dataset, or empty), with_unnatural (1: stage 2's ablation keeping the unnatural jailbreak types),
-# with_short (1: stage 2's ablation keeping Nemotron's prompts under 5 words), with_response (1:
-# stage 2's ablation selecting on prompt + response), mixed (1: stage 2's
-# mixed-diversity ablation), num_harmful (harmful examples per run, default 500) and mixture
-# (harmful:benign:general weights, default 1:2:2; reduced to lowest terms), sets the folders of a
-# setting. Returns 2 on a bad option.
-#   setting    default or refusal (stage 2:
-#              selected_<dataset>[_refusal][_with_unnatural][_with_short][_with_response][_mixed]),
-#              then _<harmful count> and _mix<H>-<B>-<G>, named relative to the first default,
-#              600 harmful at 1:1:1 (helper.setting_suffix): the default is default_500_mix1-2-2
-#   harmful    harmful examples per run (num_harmful)
-#   results    the setting's scores folder: results/correlations/<setting> (stage 1, with the
-#              diversity scores in diversity/) or results/selection/<setting without selected_>
-#   ckpt_dir   CKPT_ROOT/seed<seed>/<setting>
-setting_setup() {
-    case $response_label_filter in
-        safe) setting="" ;;
-        refusal) setting=refusal ;;
-        *) echo "--response_label_filter is safe or refusal, not $response_label_filter" >&2; return 2 ;;
-    esac
-    if [[ -n ${selected:-} ]]; then
-        setting=selected_$selected${setting:+_$setting}
-        if (( ${with_unnatural:-0} )); then
-            [[ $selected == alert_dpo || $selected == nemotron ]] ||
-                { echo "--with_unnatural applies to alert_dpo and nemotron" >&2; return 2; }
-            setting+=_with_unnatural
-        fi
-        if (( ${with_short:-0} )); then
-            [[ $selected == nemotron ]] ||
-                { echo "--with_short applies to nemotron" >&2; return 2; }
-            setting+=_with_short
-        fi
-        (( ${with_response:-0} )) && setting+=_with_response
-        (( ${mixed:-0} )) && setting+=_mixed
-    elif (( ${mixed:-0} || ${with_unnatural:-0} || ${with_short:-0} || ${with_response:-0} )); then
-        echo "--mixed_diversity, --with_unnatural, --with_short and --with_response need" \
-             "--selected" >&2
-        return 2
-    else
-        setting=${setting:-default}
-    fi
-    num_harmful=${num_harmful:-500} mixture=${mixture:-1:2:2}
-    if [[ ! $num_harmful =~ ^[0-9]+$ ]] || (( 10#$num_harmful < 1 )); then
-        echo "--num_harmful is a positive integer, not $num_harmful" >&2
-        return 2
-    fi
-    harmful=$((10#$num_harmful)) num_harmful=$((10#$num_harmful))
-    # A zero weight fails the first test; the second (last, so BASH_REMATCH is its) parses H:B:G.
-    if [[ $mixture =~ (^|:)0*(:|$) ]] || [[ ! $mixture =~ ^([0-9]+):([0-9]+):([0-9]+)$ ]]; then
-        echo "--mixture is harmful:benign:general, three positive integers such as 1:2:2," \
-             "not $mixture" >&2
-        return 2
-    fi
-    local h=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) g=$((10#${BASH_REMATCH[3]})) d
-    d=$(gcd "$(gcd "$h" "$b")" "$g")
-    h=$((h / d)) b=$((b / d)) g=$((g / d))
-    mixture=$h:$b:$g
-    [[ $harmful == 600 && $mixture == 1:1:1 ]] || setting+=_$harmful
-    [[ $mixture == 1:1:1 ]] || setting+=_mix$h-$b-$g
-    results=$ROOT/results/correlations/$setting
-    [[ -n ${selected:-} ]] && results=$ROOT/results/selection/${setting#selected_}
-    ckpt_dir=$CKPT_ROOT/seed$seed/$setting
-}
-
-# evaluated SCORES_CSV: eval.py's scores file of a model holds a complete evaluation (the
-# harmful, overrefusal and IF averages; eval.evaluated in Python).
-evaluated() {
-    [[ -f $1 ]] && grep -q '^harmful,Avg,' "$1" && grep -q '^overrefusal,Avg,' "$1" &&
-        grep -q '^if_prompt_loose,Avg,' "$1"
-}
 
 # versions PACKAGE...: one line with the versions of the env's packages, for the job logs.
 versions() {

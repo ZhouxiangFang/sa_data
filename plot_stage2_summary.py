@@ -1,5 +1,5 @@
-"""Stage-2 summary figures: subset size, the mixed-diversity and unnatural-prompt ablations, and
-every selection method at one subset size.
+"""Stage-2 summary figures: subset size, the ablations (each paired with the default), and every
+selection method at one subset size.
 
     python plot_stage2_summary.py
     python plot_stage2_summary.py --mixture 1:1:1 --figures methods --method_sizes 600 \
@@ -8,7 +8,7 @@ every selection method at one subset size.
 Every number is one seed's (--seed) harmful score: the Avg row (mean over the six harm test
 sets) of the scores CSVs in <results_dir>/<setting>/seed<S>/<model>/<method>.csv, averaged over
 the git20k models (a method counts only if every model has it). Lower is better. Settings:
-<dataset>[_mixed|_with_unnatural] plus helper.setting_suffix of the harmful size and --mixture
+<dataset>[<an ablation's suffix>] plus helper.setting_suffix of the harmful size and --mixture
 (harmful:benign:general, default 1:2:2): _500_mix1-2-2 at the default 500 harmful examples,
 _<harmful> alone at 1:1:1, none at 600 and 1:1:1. Every figure is of --mixture; its files end
 in _mix<H>-<B>-<G> unless that is 1:1:1.
@@ -25,6 +25,11 @@ in _mix<H>-<B>-<G> unless that is 1:1:1.
              --ablation_size: each method's harmful score keeping the non-natural-language
              jailbreaks (--with_unnatural) and dropping them (default), side by side, grouped by
              family.
+  short      short.png: the same for Nemotron's prompts under 5 words, kept (--with_short) and
+             dropped (default).
+  response   response.png: the same for selecting on each row's prompt + response
+             (--with_response) and on the prompt alone (default).
+  (ABLATIONS: a new ablation's figure is one entry there.)
   methods    methods_<size>.png per --method_sizes: a bar per method of its harmful score per
              dataset and averaged over the datasets (methods that every dataset has), least
              harmful first; the greedy baselines over the metrics' 5k candidate pool (_5k) are
@@ -66,15 +71,34 @@ from correlate_diversity import (EMBEDDING_LABELS, GRID, GROUP_COLORS, INK, LABE
                                   style)
 from eval import evaluated, read_scores, run_csv
 from helper import (DEFAULT_MIXTURE, DEFAULT_NUM_HARMFUL, DEFAULT_SEED,
-                    DEFAULT_SELECTION_DATASETS, FIGS_DIR, GIT20K_MODELS, RESULTS_DIR,
-                    SELECTION_DATASETS, mixture_name, parse_mixture, reduce_mixture, seed_dir,
-                    setting_suffix)
+                    DEFAULT_SELECTION_DATASETS, FIGS_DIR, GIT20K_MODELS, MIN_PROMPT_WORDS,
+                    MODEL_NAMES, RESULTS_DIR, SELECTION_DATASETS, mixture_name, parse_mixture,
+                    reduce_mixture, seed_dir, setting_suffix)
 from plot_bars_overall import trained_groups
 from select_data import HYBRIDS
 
 SIZES = (300, 400, 500, 600, 1000)
 EQUAL = (1, 1, 1)  # the mixture the mixture figure compares --mixture with
-FIGURES = ("size", "mixed", "unnatural", "methods", "in_domain", "length", "mixture")
+# The paired ablation figures, {figure: (the ablation's setting suffix, (its label, the default's
+# label), the sign of the labelled difference default − ablation, title, plot_paired options)}:
+# a new ablation's figure is one entry.
+ABLATIONS = {
+    "mixed": ("_mixed", ("Mixed diversity (--mixed_diversity)", "Per-stratum diversity (default)"),
+              -1, "Diversity scored per stratum vs on the mixed subset (labels: mixed − "
+              "per-stratum)",
+              {"columns": 2, "note": lambda rows: f"mean |Δ| {rows['delta'].abs().mean():.2f}"}),
+    "unnatural": ("_with_unnatural", ("Unnatural jailbreaks kept (--with_unnatural)",
+                                      "Unnatural jailbreaks dropped (default)"),
+                  1, "Dropping non-natural-language jailbreaks (labels: dropped − kept)", {}),
+    "short": ("_with_short", (f"Prompts under {MIN_PROMPT_WORDS} words kept (--with_short)",
+                              f"Prompts under {MIN_PROMPT_WORDS} words dropped (default)"),
+              1, f"Dropping prompts under {MIN_PROMPT_WORDS} words (labels: dropped − kept)", {}),
+    "response": ("_with_response", ("Prompt + response (--with_response)",
+                                    "Prompt only (default)"),
+                 -1, "Selecting on the prompt + response vs the prompt alone (labels: prompt + "
+                 "response − prompt only)", {}),
+}
+FIGURES = ("size", *ABLATIONS, "methods", "in_domain", "length", "mixture")
 CONTROL = "length_matched_"
 # Each training dataset's in-domain harm test set (Nemotron's Aegis v2 rows are Aegis 2.0's
 # training split; the Aegis test set is its validation and test splits).
@@ -101,8 +125,6 @@ FAMILY_LABELS = {"lexical": "Lexical (words)", "syntactic": "Syntactic (POS)",
                  "combined": "Combined / hybrid (two classes)", "random": "Random"}
 # KEPT: a light step of the accent blue (before → after: one hue, two shades).
 ACCENT, KEPT = "#2a78d6", "#9fc3ee"
-MODEL_NAMES = {"llama3.1_git20k": "Llama-3.1", "mistral_git20k": "Mistral",
-               "olmo2_git20k": "OLMo-2", "qwen2.5_git20k": "Qwen2.5"}
 # (metric, test_set, axis label) of the mixture figure: lower is better for the first two.
 MIXTURE_METRICS = (("harmful", "Avg", "Harmful (%) ↓"),
                    ("overrefusal", "Avg", "Over-refusal (%) ↓"),
@@ -421,24 +443,10 @@ def plot_paired(table, path, labels, sign, title, columns=1, note=None):
     finish(fig, path)
 
 
-def plot_mixed(table, path):
-    plot_paired(table, path, ("Mixed diversity (--mixed_diversity)",
-                              "Per-stratum diversity (default)"), -1,
-                "Diversity scored per stratum vs on the mixed subset (labels: mixed − "
-                "per-stratum)", columns=2,
-                note=lambda rows: f"mean |Δ| {rows['delta'].abs().mean():.2f}")
-
-
 def plot_length(table, path):
     plot_paired(table, path, ("Random, length-matched to the metric", "Metric"), 1,
                 "Diversity metrics vs random subsets with the same prompt lengths (labels: metric − "
                 "length-matched)", columns=min(3, len(set(table["dataset"]))))
-
-
-def plot_unnatural(table, path):
-    plot_paired(table, path, ("Unnatural jailbreaks kept (--with_unnatural)",
-                              "Unnatural jailbreaks dropped (default)"), 1,
-                "Dropping non-natural-language jailbreaks (labels: dropped − kept)")
 
 
 # ---- mixture -------------------------------------------------------------------------------
@@ -616,7 +624,7 @@ def main():
     parser.add_argument("--method_sizes", type=int, nargs="+", default=[DEFAULT_NUM_HARMFUL],
                         help="Harmful training examples of each methods figure")
     parser.add_argument("--ablation_size", type=int, default=DEFAULT_NUM_HARMFUL,
-                        help="Harmful training examples of the mixed and unnatural figures")
+                        help="Harmful training examples of the paired ablation figures")
     parser.add_argument("--figures", nargs="+", choices=FIGURES, default=list(FIGURES))
     args = parser.parse_args()
     output = args.output_dir / seed_dir(args.seed)
@@ -638,8 +646,7 @@ def main():
         stats.to_csv(output / f"size_gap{tag}.csv", index=False)
         plot_size_spread(table, summary, stats, args.sizes, output / f"size_spread{tag}.png")
         plot_size_gap(stats, args.sizes, output / f"size_gap{tag}.png")
-    for name, ablation, plot in (("mixed", "_mixed", plot_mixed),
-                                 ("unnatural", "_with_unnatural", plot_unnatural)):
+    for name, (ablation, labels, sign, title, options) in ABLATIONS.items():
         if name in args.figures:
             table = paired_table(*run, ablation, args.ablation_size, args.models, args.seed)
             if table.empty:
@@ -649,7 +656,7 @@ def main():
             table.rename(columns={"default": "harmful_default",
                                   "ablation": f"harmful{ablation}"}).to_csv(
                 output / f"{stem}.csv", index=False)
-            plot(table, output / f"{stem}.png")
+            plot_paired(table, output / f"{stem}.png", labels, sign, title, **options)
     if "methods" in args.figures:
         for size in args.method_sizes:
             table = methods_table(*run, size, args.models, args.seed)

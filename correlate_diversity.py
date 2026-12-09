@@ -65,7 +65,7 @@ LABELS = {
        for stat, column in EMBEDDING_COLUMNS["pos"].items()},
     "syntactic_knn_cosine_1↑": "POS KNN-1", "syntactic_knn_cosine_3↑": "POS KNN-3",
     **{column: f"{EMBEDDING_LABELS[name]} {STAT_LABELS[stat]}"
-       for name, columns in EMBEDDING_COLUMNS.items() if name.startswith("mixed_")
+       for name, columns in EMBEDDING_COLUMNS.items() if name not in ("text", "pos")
        for stat, column in columns.items()},
 }
 # Categorical slots 1-4 of the reference palette, in its fixed order (4: yellow).

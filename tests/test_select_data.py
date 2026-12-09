@@ -457,22 +457,22 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(sd.unnatural("wildjailbreak", nemotron).tolist(),
                          [False, True, True, True, False, False])  # encoded prompts only
         self.assertEqual(sd.NEMOTRON_STRATA["sdg_sscr"], "vanilla")
-        path = helper.selection_csv(43, "nemotron", "random", 600, with_unnatural=True)
+        path = helper.Selection("nemotron", with_unnatural=True).csv(43, "random", 600)
         self.assertEqual(path.parent.name, "nemotron_with_unnatural")
 
     def test_training_reads_the_selected_subset(self):
         benign = pd.DataFrame({"prompt": [f"b{i}" for i in range(9)], "response": ["ok"] * 9})
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.object(helper, "SAMPLES_DIR", Path(directory)):
-            path = helper.selection_csv(43, "nemotron", "semantic_vendi", 3)
+            path = helper.Selection("nemotron").csv(43, "semantic_vendi", 3)
             self.assertEqual(path, Path(directory)
                              / "stage2_selected/seed43/nemotron/semantic_vendi_3.csv")
             path.parent.mkdir(parents=True)
             pd.DataFrame({"row": [5, 1, 1], "prompt": ["x", "None", "None"],
                           "response": ["no"] * 3}).to_csv(path, index=False)
-            self.assertEqual(helper.selection_methods(43, "nemotron", 3), ["semantic_vendi"])
+            self.assertEqual(helper.Selection("nemotron").methods(43, 3), ["semantic_vendi"])
             mixture, info = helper.training_examples(
-                "semantic_vendi", 43, Tokenizer(), 3, selected="nemotron", samples_dir=None,
+                "semantic_vendi", 43, Tokenizer(), 3, selection=helper.Selection("nemotron"), samples_dir=None,
                 mixture=(1, 1, 1),
                 benign_pool=benign, general_pool=benign.assign(prompt=lambda d: "g" + d.prompt))
             self.assertEqual(info["files"]["harmful"], path)

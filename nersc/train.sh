@@ -6,21 +6,12 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 usage() {
     cat <<'EOF'
-Usage: nersc/train.sh [options] [-- align.py options]
+Usage: nersc/train.sh [setting options] [options] [-- align.py options]
 
-  --seed SEED            Run seed (default: 43)
   --models MODEL...      Starting models (default: the four git20k models)
   --abbrs ABBR...        Only these groups (default: every WildGuardMix subcategory with enough
                          examples, plus the random and evenly baselines; random_all and
                          evenly_all, the baselines over the whole eligible pool, only if named)
-  --num_harmful N        Harmful examples per job (default: 500)
-  --mixture H:B:G        harmful:benign:general weights; benign and general follow the harmful
-                         count (default: 1:2:2, 500 + 1,000 + 1,000)
-  --response_label_filter safe|refusal
-                         Responses of the harmful examples (default: safe)
-  --selected DATASET     Stage 2: train on every subset select_data.py selected from DATASET
-                         for the seed (--abbrs then names selection methods)
-  --mixed_diversity      With --selected: the subsets of the mixed-diversity ablation
   --eval                 Also evaluate each checkpoint once it is trained (DELETE_CKPTS=1 then
                          deletes it; default: kept); saved checkpoints are evaluated right away
   --eval_only            Only evaluate the saved checkpoints (implies --eval)
@@ -28,7 +19,7 @@ Usage: nersc/train.sh [options] [-- align.py options]
 
 Checkpoints go to CKPT_ROOT/seed<seed>/<setting>/ and scores to results/correlations/<setting>/
 (stage 1) or results/selection/<dataset>.../ (stage 2), responses to the same tree under
-$SCRATCH/results (setting_setup in nersc/common.sh). Jobs whose checkpoint is saved or
+$SCRATCH/results (setting_setup in shared.sh). Jobs whose checkpoint is saved or
 evaluated are skipped, so rerunning resumes; a checkpoint or scores from other training data or
 settings (a stale fingerprint, train_jobs.py) stop the submission unless OVERWRITE_STALE=1
 retrains them. Each training job uses TRAIN_NGPUS (4: a whole node) x A100 (GPU_CONSTRAINT,
@@ -38,26 +29,20 @@ Logs: log/slurm/align_<job>_<task>.log and eval_<job>_<task>.log; the plan of a 
 log/slurm/jobs_<stamp>.tsv (line i+1 = task i). DEPENDENCY (e.g. afterany:<job>) delays the
 training array until that job ends.
 EOF
+    setting_usage
 }
 
-seed=43 models=() abbrs=() align_args=() response_label_filter=safe num_harmful="" mixture=""
-selected=""
-mixed=0
-eval=0 eval_only=0 dry_run=0
+setting_defaults
+models=() abbrs=() align_args=() eval=0 eval_only=0 dry_run=0
 while (( $# )); do
+    setting_option "$@" && { shift "$taken"; continue; }
     case $1 in
         --models|--abbrs)
             list=${1#--}
             shift
             while (( $# )) && [[ $1 != --* ]]; do add_values "$list" "$1"; shift; done
             ;;
-        --seed|--num_harmful|--mixture|--response_label_filter|--selected)
-            (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
-            printf -v "${1#--}" '%s' "$2"
-            shift 2
-            ;;
         --eval) eval=1; shift ;;
-        --mixed_diversity) mixed=1; shift ;;
         --eval_only) eval=1 eval_only=1; shift ;;
         --dry_run) dry_run=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -66,10 +51,7 @@ while (( $# )); do
     esac
 done
 setting_setup || exit 2
-settings=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
-          --response_label_filter "$response_label_filter")
-[[ -n $selected ]] && settings+=(--selected "$selected")
-(( mixed )) && settings+=(--mixed_diversity)
+settings=("${setting_args[@]}")
 
 if (( EFFECTIVE_BATCH % (TRAIN_NGPUS * MICRO_BATCH) )); then
     echo "EFFECTIVE_BATCH=$EFFECTIVE_BATCH is not a multiple of" \

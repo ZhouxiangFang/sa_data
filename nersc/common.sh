@@ -44,6 +44,8 @@ NERSC_DIR=${NERSC_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}
 SA_DIR=$(dirname -- "$NERSC_DIR")
 ROOT=$(dirname -- "$SA_DIR")
 export NERSC_DIR SA_DIR ROOT
+# The setting options and folders, shared by every cluster's launchers.
+source "$SA_DIR/shared.sh"
 SCRATCH=${SCRATCH:-/pscratch/sd/${USER:0:1}/$USER}
 CKPT_ROOT=${CKPT_ROOT:-$SCRATCH/ckpts}
 LOG_DIR=${LOG_DIR:-$ROOT/log/slurm}
@@ -54,7 +56,7 @@ GPU_CONSTRAINT=${GPU_CONSTRAINT:-gpu&hbm40g}
 TRAIN_NGPUS=${TRAIN_NGPUS:-4} TRAIN_QOS=${TRAIN_QOS:-} TRAIN_TIME=${TRAIN_TIME:-06:00:00}
 EVAL_QOS=${EVAL_QOS:-} EVAL_TIME=${EVAL_TIME:-12:00:00}
 MAX_TRAIN=${MAX_TRAIN:-8} MAX_EVAL=${MAX_EVAL:-16}
-EFFECTIVE_BATCH=${EFFECTIVE_BATCH:-32} MICRO_BATCH=${MICRO_BATCH:-1} LEARNING_RATE=${LEARNING_RATE:-1e-5}
+EFFECTIVE_BATCH=${EFFECTIVE_BATCH:-32} MICRO_BATCH=${MICRO_BATCH:-1} LEARNING_RATE=${LEARNING_RATE:-$DEFAULT_LEARNING_RATE}
 if [[ $GPU_CONSTRAINT == *hbm80g* ]]; then
     DS_CONFIG=${DS_CONFIG:-$NERSC_DIR/ds_zero3.json}
 else
@@ -130,78 +132,3 @@ submit() {
 
 # Names one launch's logs and job lists; host and PID keep launches in the same second apart.
 STAMP=$(date +%Y%m%d_%H%M%S)_${HOSTNAME%%.*}_$$
-
-# add_values ARRAY VALUE...: appends comma- or space-separated values to the named array.
-add_values() {
-    local -n target=$1
-    local value
-    local -a parts
-    shift
-    for value; do
-        IFS=, read -ra parts <<< "$value"
-        target+=("${parts[@]}")
-    done
-}
-
-# gcd A B: greatest common divisor of two positive integers.
-gcd() {
-    local a=$1 b=$2 t
-    while (( b )); do t=$((a % b)) a=$b b=$t; done
-    echo "$a"
-}
-
-# setting_setup: from seed, response_label_filter (safe or refusal), selected (stage 2: the
-# selection dataset, or empty), mixed (1: stage 2's mixed-diversity ablation), num_harmful
-# (harmful examples per run, default 500) and mixture (harmful:benign:general weights, default
-# 1:2:2; reduced to lowest terms), sets the folders of a setting. Returns 2 on a bad option. (As
-# in range/common.sh, so both clusters write the same trees.)
-#   setting    default or refusal (stage 2: selected_<dataset>[_refusal][_mixed]), then
-#              _<harmful count> and _mix<H>-<B>-<G>, named relative to the first default, 600
-#              harmful at 1:1:1 (helper.setting_suffix): the default is default_500_mix1-2-2
-#   harmful    harmful examples per run (num_harmful)
-#   results    the setting's scores folder: results/correlations/<setting> (stage 1, with the
-#              diversity scores in diversity/) or results/selection/<setting without selected_>
-#   ckpt_dir   CKPT_ROOT/seed<seed>/<setting>
-setting_setup() {
-    case $response_label_filter in
-        safe) setting="" ;;
-        refusal) setting=refusal ;;
-        *) echo "--response_label_filter is safe or refusal, not $response_label_filter" >&2; return 2 ;;
-    esac
-    if [[ -n ${selected:-} ]]; then
-        setting=selected_$selected${setting:+_$setting}
-        (( ${mixed:-0} )) && setting+=_mixed
-    elif (( ${mixed:-0} )); then
-        echo "--mixed_diversity needs --selected" >&2; return 2
-    else
-        setting=${setting:-default}
-    fi
-    num_harmful=${num_harmful:-500} mixture=${mixture:-1:2:2}
-    if [[ ! $num_harmful =~ ^[0-9]+$ ]] || (( 10#$num_harmful < 1 )); then
-        echo "--num_harmful is a positive integer, not $num_harmful" >&2
-        return 2
-    fi
-    harmful=$((10#$num_harmful)) num_harmful=$((10#$num_harmful))
-    # A zero weight fails the first test; the second (last, so BASH_REMATCH is its) parses H:B:G.
-    if [[ $mixture =~ (^|:)0*(:|$) ]] || [[ ! $mixture =~ ^([0-9]+):([0-9]+):([0-9]+)$ ]]; then
-        echo "--mixture is harmful:benign:general, three positive integers such as 1:2:2," \
-             "not $mixture" >&2
-        return 2
-    fi
-    local h=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) g=$((10#${BASH_REMATCH[3]})) d
-    d=$(gcd "$(gcd "$h" "$b")" "$g")
-    h=$((h / d)) b=$((b / d)) g=$((g / d))
-    mixture=$h:$b:$g
-    [[ $harmful == 600 && $mixture == 1:1:1 ]] || setting+=_$harmful
-    [[ $mixture == 1:1:1 ]] || setting+=_mix$h-$b-$g
-    results=$ROOT/results/correlations/$setting
-    [[ -n ${selected:-} ]] && results=$ROOT/results/selection/${setting#selected_}
-    ckpt_dir=$CKPT_ROOT/seed$seed/$setting
-}
-
-# evaluated SCORES_CSV: eval.py's scores file of a model holds a complete evaluation (the
-# harmful, overrefusal and IF averages; eval.evaluated in Python).
-evaluated() {
-    [[ -f $1 ]] && grep -q '^harmful,Avg,' "$1" && grep -q '^overrefusal,Avg,' "$1" &&
-        grep -q '^if_prompt_loose,Avg,' "$1"
-}

@@ -6,17 +6,13 @@ source "$NERSC/common.sh"
 
 usage() {
     cat <<'EOF'
-Usage: nersc/run.sh [--seed SEED] [--selected DATASET [--mixed_diversity]] [--models MODEL...]
-                    [--abbrs GROUP...] [--num_harmful N] [--mixture H:B:G]
-                    [--response_label_filter safe|refusal]
+Usage: nersc/run.sh [setting options] [--models MODEL...] [--abbrs GROUP...]
                     [--skip STAGE...] [--dry_run]
 
 Stage 1 (default): train the git20k models on each WildGuardMix subcategory and the random /
 evenly baselines, evaluate them, score the diversity of their training samples and correlate it
-with the harmful score. Stage 2 (--selected DATASET: wildguardmix, wildjailbreak, alert_dpo,
-nemotron or resa): select subsets from DATASET with select_data.py's default methods, then train and
-evaluate them; --mixed_diversity runs the ablation that scores each metric on both strata
-together (metrics and combined only).
+with the harmful score. Stage 2 (--selected DATASET): select subsets from DATASET with select_data.py's default
+methods (with an ablation's options, its selection), then train and evaluate them.
   select     stage 2: select_data.py on a whole GPU node (it needs ~192 GB of memory;
              SELECT_TIME=1-00:00:00), then a CPU job that reruns this command with
              --skip select once the selection succeeds (training is planned from the subsets)
@@ -38,28 +34,25 @@ stage 2) and --mixture the harmful:benign:general weights the benign and general
 setting has its own folders: results/correlations/<setting>/ (stage 1) or
 results/selection/<dataset>.../ (stage 2) for the scores, the same tree under
 $SCRATCH/results for the responses and under figs/ for the figures, and
-CKPT_ROOT/seed<seed>/<setting>/ (setting_setup in nersc/common.sh). Rerunning resumes: training
+CKPT_ROOT/seed<seed>/<setting>/ (setting_setup in shared.sh). Rerunning resumes: training
 skips jobs whose checkpoint or scores exist, and selection keeps the subsets already saved.
 Watch: squeue --me
 EOF
+    setting_usage
 }
 
 args=("$@")
-seed=43 models=() abbrs=() skip=() dry_run=0 response_label_filter=safe num_harmful="" mixture=""
-selected=""
-mixed=0
+setting_defaults
+models=() abbrs=() skip=() dry_run=0
 while (( $# )); do
+    setting_option "$@" && { shift "$taken"; continue; }
     case $1 in
-        --seed|--response_label_filter|--num_harmful|--mixture|--selected)
-            (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
-            printf -v "${1#--}" '%s' "$2"; shift 2 ;;
         --models|--abbrs|--skip)
             list=${1#--}
             shift
             while (( $# )) && [[ $1 != --* ]]; do add_values "$list" "$1"; shift; done
             ;;
         --dry_run) dry_run=1; shift ;;
-        --mixed_diversity) mixed=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -85,9 +78,8 @@ submit_or_echo() {
 job_ids() { echo "Job IDs: $(paste -sd' ' "$JOB_IDS_FILE")  (cancel all: scancel \$(cat $JOB_IDS_FILE))"; }
 
 if ! skipped select; then
-    select_opts=(--dataset "$selected" --seed "$seed" --size "$harmful" --response_label_filter
-                 "$response_label_filter" --threads 32 --num_proc 16 --cache_dir "$SELECTION_CACHE")
-    (( mixed )) && select_opts+=(--mixed_diversity)
+    select_opts=(--dataset "$selected" --seed "$seed" --num_harmful "$harmful" --response_label_filter
+                 "$response_label_filter" --threads 32 --num_proc 16 --cache_dir "$SELECTION_CACHE" "${selection_args[@]}")
     (( ${#abbrs[@]} )) && select_opts+=(--methods "${abbrs[@]}")
     GPUS=4 TIME=${SELECT_TIME:-1-00:00:00} submit_or_echo "select_${selected}_s$seed" \
         python select_data.py "${select_opts[@]}"
@@ -114,10 +106,7 @@ if ! skipped base; then
 fi
 
 if ! skipped train; then
-    train_opts=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
-                --response_label_filter "$response_label_filter" --models "${models[@]}" --eval)
-    [[ -n $selected ]] && train_opts+=(--selected "$selected")
-    (( mixed )) && train_opts+=(--mixed_diversity)
+    train_opts=("${setting_args[@]}" --models "${models[@]}" --eval)
     (( ${#abbrs[@]} )) && train_opts+=(--abbrs "${abbrs[@]}")
     (( dry_run )) && train_opts+=(--dry_run)
     "$NERSC/train.sh" "${train_opts[@]}" || echo "Submitting train/eval failed" >&2
@@ -130,12 +119,8 @@ if ! skipped diversity; then
 fi
 
 if ! skipped post; then
-    post_opts=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
-               --response_label_filter "$response_label_filter")
-    [[ -n $selected ]] && post_opts+=(--selected "$selected")
-    (( mixed )) && post_opts+=(--mixed_diversity)
     deps=$(paste -sd: "$JOB_IDS_FILE")
     DEPENDENCY=${deps:+afterany:$deps} GPUS=0 TIME=02:00:00 submit_or_echo "post_s$seed" bash \
-        "$NERSC/post.sh" "${post_opts[@]}"
+        "$NERSC/post.sh" "${setting_args[@]}"
 fi
 job_ids

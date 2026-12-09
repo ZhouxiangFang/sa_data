@@ -32,7 +32,8 @@ class MetricTests(unittest.TestCase):
             "syntactic_pos_cluster_inertia↑", "syntactic_knn_cosine_1↑",
             "syntactic_knn_cosine_3↑",
             *(f"syntactic_mixed_{mask}_{stat}↑" for mask in ("weak", "medium", "strong")
-              for stat in stats)))
+              for stat in stats),
+            *(f"semantic_topic_{stat}↑" for stat in stats)))
         seqs = random_seqs(random.Random(2))
         rng = np.random.default_rng(1)
         x = {name: rng.normal(size=(len(seqs), 8)) for name in cd.EMBEDDING_COLUMNS}

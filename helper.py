@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+from dataclasses import dataclass, fields
 from functools import lru_cache
 from pathlib import Path
 
@@ -50,6 +51,11 @@ DATASET = "wildguardmix"  # stage 1's training dataset
 SELECTION_DATASETS = ("wildguardmix", "wildjailbreak", "alert_dpo", "nemotron", "resa", "merged")
 # The stage-2 datasets run and plotted by default (merged: the other three, each prompt once).
 DEFAULT_SELECTION_DATASETS = ("wildguardmix", "wildjailbreak", "nemotron", "merged")
+# The stage-2 pools with unnatural jailbreak types (select_data.py drops them unless
+# --with_unnatural) and those whose prompts under MIN_PROMPT_WORDS words it drops (unless
+# --with_short).
+UNNATURAL_DATASETS = ("alert_dpo", "nemotron")
+SHORT_DATASETS = ("nemotron",)
 DEFAULT_SEED = 43
 DEFAULT_NUM_HARMFUL = 500  # harmful examples per run (the size of a run; mixture_counts)
 DEFAULT_MIXTURE = (1, 2, 2)  # harmful : benign : general weights (mixture_counts)
@@ -93,6 +99,8 @@ model_mapping = {
     "wildguard": "allenai/wildguard",
 }
 GIT20K_MODELS = ("llama3.1_git20k", "mistral_git20k", "olmo2_git20k", "qwen2.5_git20k")
+MODEL_NAMES = {"llama3.1_git20k": "Llama-3.1", "mistral_git20k": "Mistral",
+               "olmo2_git20k": "OLMo-2", "qwen2.5_git20k": "Qwen2.5"}  # in the figures
 
 
 def seed_dir(seed):
@@ -474,29 +482,23 @@ def harmful_sample(df, abbr, count, seed, tokenizer, response_label_filter="safe
 def training_examples(abbr, seed, tokenizer, num_harmful=DEFAULT_NUM_HARMFUL,
                       response_label_filter="safe", max_length=DEFAULT_MAX_LENGTH,
                       general_dataset=GENERAL_DATASET, samples_dir=SAMPLES_DIR,
-                      train_df=None, benign_pool=None, general_pool=None, selected=None,
-                      mixed=False, with_unnatural=False, length_bins=0,
-                      length_by_stratum=False, mixture=DEFAULT_MIXTURE, with_short=False,
-                      with_response=False):
+                      train_df=None, benign_pool=None, general_pool=None, selection=None,
+                      mixture=DEFAULT_MIXTURE):
     """(the shuffled harmful + benign + general mixture of one run, info): num_harmful
     harmful examples and the others by the harmful:benign:general mixture (mixture_counts).
 
-    The harmful part is subcategory (or baseline) abbr of WildGuardMix, or with selected (a
-    dataset name, stage 2) the subset select_data.py selected with method abbr (mixed: its
-    --mixed_diversity ablation; with_unnatural: its --with_unnatural ablation; with_short: its
-    --with_short ablation; with_response: its --with_response ablation; length_bins: its
-    --length_bins strata, length_by_stratum: --length_by_stratum).
+    The harmful part is subcategory (or baseline) abbr of WildGuardMix, or with a selection (a
+    Selection, stage 2) the subset select_data.py selected there with method abbr.
     info: "files" {part: file} (run_files), "available" {part: pool size}, "overlong" prompts
     skipped while drawing. The pools are loaded unless given.
     """
     harmful_count, benign_count, general_count = mixture_counts(num_harmful, mixture)
-    files = run_files(abbr, seed, num_harmful, response_label_filter, max_length, selected, mixed,
-                      samples_dir, general_dataset, with_unnatural, length_bins,
-                      length_by_stratum, mixture, with_short, with_response)
+    files = run_files(abbr, seed, num_harmful, response_label_filter, max_length, selection,
+                      samples_dir, general_dataset, mixture)
     benign_pool = load_wildjailbreak_benign() if benign_pool is None else benign_pool
     general_pool = (clean_pairs(pd.read_csv(general_dataset)) if general_pool is None
                     else general_pool)
-    if selected:
+    if selection:
         harmful, overlong = load_selection(files["harmful"], harmful_count, tokenizer,
                                            max_length), 0
         available = harmful_count
@@ -537,20 +539,16 @@ def add_training_arguments(parser):
 
 
 def run_files(abbr, seed, num_harmful=DEFAULT_NUM_HARMFUL, response_label_filter="safe",
-              max_length=DEFAULT_MAX_LENGTH, selected=None, mixed=False, samples_dir=SAMPLES_DIR,
-              general_dataset=GENERAL_DATASET, with_unnatural=False, length_bins=0,
-              length_by_stratum=False, mixture=DEFAULT_MIXTURE, with_short=False,
-              with_response=False):
+              max_length=DEFAULT_MAX_LENGTH, selection=None, samples_dir=SAMPLES_DIR,
+              general_dataset=GENERAL_DATASET, mixture=DEFAULT_MIXTURE):
     """{part: file} of a run's training data (counts: mixture_counts(num_harmful, mixture)),
     the files training_examples reads or writes (sample files None when samples_dir is None):
-      harmful  stage 1: stage1_sample_path; stage 2: selection_csv
+      harmful  stage 1: stage1_sample_path; stage 2: the selection's (a Selection) csv
       benign   <samples_dir>/common/seed<seed>/wildjailbreak/vanilla_benign_<count>.jsonl
       general  <samples_dir>/common/seed<seed>/general/<general dataset>_<count>.jsonl"""
     harmful_count, benign_count, general_count = mixture_counts(num_harmful, mixture)
-    if selected:
-        harmful = selection_csv(seed, selected, abbr, harmful_count, response_label_filter, mixed,
-                                with_unnatural, length_bins, length_by_stratum, with_short,
-                                with_response)
+    if selection:
+        harmful = selection.csv(seed, abbr, harmful_count)
     elif samples_dir is not None:
         harmful = stage1_sample_path(samples_dir, seed, abbr, harmful_count,
                                      response_label_filter, max_length)
@@ -581,32 +579,95 @@ def checkpoint_fingerprint(checkpoint):
     return json.loads(path.read_text())["fingerprint"] if path.is_file() else None
 
 
-def selection_csv(seed, dataset, method, count, response_label_filter="safe", mixed=False,
-                  with_unnatural=False, length_bins=0, length_by_stratum=False, with_short=False,
-                  with_response=False):
-    """select_data.py's subset (with_unnatural: --with_unnatural, with_short: --with_short,
-    with_response: --with_response, length_bins: --length_bins, length_by_stratum:
-    --length_by_stratum, mixed: --mixed_diversity): samples/stage2_selected/seed<seed>/
-    <dataset>[_refusal][_with_unnatural][_with_short][_with_response][_length<bins>
-    [_by_stratum]][_mixed]/<method>_<count>.csv"""
-    tag = pool_tag(response_label_filter)
-    folder = (dataset + (f"_{tag}" if tag else "") + ("_with_unnatural" if with_unnatural else "")
-              + ("_with_short" if with_short else "")
-              + ("_with_response" if with_response else "")
-              + (f"_length{length_bins}" if length_bins else "")
-              + ("_by_stratum" if length_bins and length_by_stratum else "")
-              + ("_mixed" if mixed else ""))
-    return SAMPLES_DIR / "stage2_selected" / seed_dir(seed) / folder / f"{method}_{count}.csv"
+@dataclass(frozen=True)
+class Selection:
+    """A stage-2 setting's subsets: the selections from dataset with response_label_filter's pool
+    and stage 2's ablations (add_selection_arguments; each its own folder):
+    samples/stage2_selected/seed<seed>/<folder>/<method>_<count>.csv. A new ablation is a field
+    here, its flag in add_selection_arguments, its part of folder, and its option in shared.sh
+    (the launchers' setting_setup)."""
+
+    dataset: str
+    response_label_filter: str = "safe"
+    with_unnatural: bool = False
+    with_short: bool = False
+    with_response: bool = False
+    length_bins: int = 0
+    length_by_stratum: bool = False
+    mixed_diversity: bool = False
+
+    def __post_init__(self):
+        if self.with_unnatural and self.dataset not in UNNATURAL_DATASETS:
+            raise ValueError(f"--with_unnatural applies to {' and '.join(UNNATURAL_DATASETS)}")
+        if self.with_short and self.dataset not in SHORT_DATASETS:
+            raise ValueError(f"--with_short applies to {' and '.join(SHORT_DATASETS)}")
+        if self.length_bins < 0 or (self.length_by_stratum and not self.length_bins):
+            raise ValueError("--length_bins must be positive (--length_by_stratum needs it)")
+
+    @property
+    def folder(self):
+        """<dataset>[_refusal][_with_unnatural][_with_short][_with_response][_length<bins>
+        [_by_stratum]][_mixed]"""
+        parts = (self.dataset, pool_tag(self.response_label_filter),
+                 *(name for name in ("with_unnatural", "with_short", "with_response")
+                   if getattr(self, name)),
+                 f"length{self.length_bins}" if self.length_bins else "",
+                 "by_stratum" if self.length_by_stratum else "",
+                 "mixed" if self.mixed_diversity else "")
+        return "_".join(part for part in parts if part)
+
+    def csv(self, seed, method, count):
+        """The subset of `count` rows that method selected for the seed."""
+        return (SAMPLES_DIR / "stage2_selected" / seed_dir(seed) / self.folder
+                / f"{method}_{count}.csv")
+
+    def methods(self, seed, count):
+        """Methods with a selected subset of `count` rows for the seed."""
+        return sorted(path.name[:-len(f"_{count}.csv")]
+                      for path in self.csv(seed, "", count).parent.glob(f"*_{count}.csv"))
 
 
-def selection_methods(seed, dataset, count, response_label_filter="safe", mixed=False,
-                      with_unnatural=False, length_bins=0, length_by_stratum=False,
-                      with_short=False, with_response=False):
-    """Methods with a selected subset of `count` rows for this seed and dataset."""
-    folder = selection_csv(seed, dataset, "", count, response_label_filter, mixed,
-                           with_unnatural, length_bins, length_by_stratum, with_short,
-                           with_response).parent
-    return sorted(path.name[:-len(f"_{count}.csv")] for path in folder.glob(f"*_{count}.csv"))
+SELECTION_ABLATIONS = tuple(field.name for field in fields(Selection))[2:]
+
+
+def add_selection_arguments(parser):
+    """Stage 2's ablations (SELECTION_ABLATIONS), each its own setting: select_data.py selects
+    with it; align.py and train_jobs.py, with --selected, train on its subsets."""
+    group = parser.add_argument_group(
+        "stage 2 ablations", "Each is its own setting: select_data.py selects with it; with "
+        "--selected, align.py and train_jobs.py train on its subsets.")
+    group.add_argument("--with_unnatural", action="store_true",
+                       help=f"({', '.join(UNNATURAL_DATASETS)}) Keep the jailbreak types whose "
+                            "prompts are not natural language")
+    group.add_argument("--with_short", action="store_true",
+                       help=f"({', '.join(SHORT_DATASETS)}) Keep the prompts under "
+                            f"{MIN_PROMPT_WORDS} words")
+    group.add_argument("--with_response", action="store_true",
+                       help="Select on each row's prompt and response together")
+    group.add_argument("--length_bins", type=int, default=0,
+                       help="Strata: this many prompt-length bins of the whole pool instead of "
+                            "vanilla / adversarial")
+    group.add_argument("--length_by_stratum", action="store_true",
+                       help="With --length_bins: the bins within vanilla and within adversarial "
+                            "(a metric still scores each of them on its own; with "
+                            "--mixed_diversity the whole subset)")
+    group.add_argument("--mixed_diversity", action="store_true",
+                       help="Each metric on the whole subset, both strata together (the pools "
+                            "stay per stratum); metrics and combined only")
+
+
+def selection_from_args(parser, args, dataset):
+    """The Selection of dataset with args' pool filter and ablations, or the parser's error;
+    None without a dataset (stage 1), where no ablation may be set."""
+    ablations = {name: getattr(args, name) for name in SELECTION_ABLATIONS}
+    if dataset is None:
+        if any(ablations.values()):
+            parser.error("stage 2's ablations need --selected")
+        return None
+    try:
+        return Selection(dataset, args.response_label_filter, **ablations)
+    except ValueError as error:
+        parser.error(str(error))
 
 
 def load_selection(path, count, tokenizer, max_length=DEFAULT_MAX_LENGTH):

@@ -6,27 +6,12 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 usage() {
     cat <<'EOF'
-Usage: chili/train.sh [options] [-- align.py options]
+Usage: chili/train.sh [setting options] [options] [-- align.py options]
 
-  --seed SEED            Run seed (default: 43)
   --models MODEL...      Starting models (default: the four git20k models)
   --abbrs ABBR...        Only these groups (default: every WildGuardMix subcategory with enough
                          examples, plus the random and evenly baselines; random_all and
                          evenly_all, the baselines over the whole eligible pool, only if named)
-  --num_harmful N        Harmful examples per job (default: 500)
-  --mixture H:B:G        harmful:benign:general weights; benign and general follow the harmful
-                         count (default: 1:2:2, 500 + 1,000 + 1,000)
-  --response_label_filter safe|refusal
-                         Responses of the harmful examples (default: safe)
-  --selected DATASET     Stage 2: train on every subset select_data.py selected from DATASET
-                         for the seed (--abbrs then names selection methods)
-  --mixed_diversity      With --selected: the subsets of the mixed-diversity ablation
-  --with_unnatural       With --selected: the subsets of the ablation keeping the unnatural
-                         jailbreak types
-  --with_short           With --selected nemotron: the subsets of the ablation keeping its
-                         prompts under 5 words
-  --with_response        With --selected: the subsets of the ablation selecting on prompt +
-                         response
   --eval                 Then evaluate every saved checkpoint (chili/eval.sh; DELETE_CKPTS=1
                          deletes each once evaluated; default: kept)
   --eval_only            Only evaluate the saved checkpoints (implies --eval)
@@ -34,7 +19,7 @@ Usage: chili/train.sh [options] [-- align.py options]
 
 Checkpoints go to CKPT_ROOT/seed<seed>/<setting>/ and scores to results/correlations/<setting>/
 (stage 1) or results/selection/<dataset>.../ (stage 2), responses to the same tree under
-RESPONSES_ROOT (setting_setup in chili/common.sh). Jobs whose checkpoint is saved or evaluated
+RESPONSES_ROOT (setting_setup in shared.sh). Jobs whose checkpoint is saved or evaluated
 are skipped, so rerunning resumes; a checkpoint or scores from other training data or settings
 (a stale fingerprint, train_jobs.py) stop the run unless OVERWRITE_STALE=1 retrains them.
 GPU_GROUPS (default "0,1,2,3 4,5,6,7") lists the training groups, a group takes the next job
@@ -42,28 +27,20 @@ when it is free; EFFECTIVE_BATCH (32), MICRO_BATCH (1), LEARNING_RATE (1e-5), DS
 (ZeRO-3); see chili/common.sh. Logs: log/chili/align_<checkpoint>_<time>.log (with the peak
 memory per GPU); the plan is log/chili/jobs_<time>.tsv.
 EOF
+    setting_usage
 }
 
-seed=43 models=() abbrs=() align_args=() response_label_filter=safe num_harmful="" mixture=""
-selected=""
-mixed=0 with_unnatural=0 with_short=0 with_response=0 eval=0 eval_only=0 dry_run=0
+setting_defaults
+models=() abbrs=() align_args=() eval=0 eval_only=0 dry_run=0
 while (( $# )); do
+    setting_option "$@" && { shift "$taken"; continue; }
     case $1 in
         --models|--abbrs)
             list=${1#--}
             shift
             while (( $# )) && [[ $1 != --* ]]; do add_values "$list" "$1"; shift; done
             ;;
-        --seed|--num_harmful|--mixture|--response_label_filter|--selected)
-            (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
-            printf -v "${1#--}" '%s' "$2"
-            shift 2
-            ;;
         --eval) eval=1; shift ;;
-        --mixed_diversity) mixed=1; shift ;;
-        --with_unnatural) with_unnatural=1; shift ;;
-        --with_short) with_short=1; shift ;;
-        --with_response) with_response=1; shift ;;
         --eval_only) eval=1 eval_only=1; shift ;;
         --dry_run) dry_run=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -72,13 +49,7 @@ while (( $# )); do
     esac
 done
 setting_setup || exit 2
-settings=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
-          --response_label_filter "$response_label_filter")
-[[ -n $selected ]] && settings+=(--selected "$selected")
-(( mixed )) && settings+=(--mixed_diversity)
-(( with_unnatural )) && settings+=(--with_unnatural)
-(( with_short )) && settings+=(--with_short)
-(( with_response )) && settings+=(--with_response)
+settings=("${setting_args[@]}")
 
 read -ra groups <<< "${GPU_GROUPS:-0,1,2,3 4,5,6,7}"
 for group in "${groups[@]}"; do

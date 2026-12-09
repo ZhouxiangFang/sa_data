@@ -22,8 +22,8 @@ across that setting's correlation groups (the subcategories, random and evenly),
 is over the models correlate_diversity.py was run with (correlations.csv), which the caption names.
 
 Then the same correlations arranged by metric (embeddings.png): for each metric computed on
-embeddings (Vendi, DistSum, NovelSum, cluster inertia, KNN-1, KNN-3), one bar per embedding (text,
-POS, mixed-weak, mixed-medium, mixed-strong), safe on top and refusal below.
+embeddings (Vendi, DistSum, NovelSum, cluster inertia, KNN-1, KNN-3), one bar per embedding scored
+(text, POS, mixed-weak, mixed-medium, mixed-strong, topic), safe on top and refusal below.
 
 Writes to figs/correlations/summary<suffix>/ (default summary_500_mix1-2-2): harmful_safe.png,
 harmful_refusal.png, correlations.png, embeddings.png, and harmful.csv, correlations.csv and
@@ -48,8 +48,8 @@ from correlate_diversity import (EMBEDDING_LABELS, GRID, GROUP_COLORS, INK, LABE
                                  MUTED, SLOTS, STAT_LABELS, embedder_label, style)
 from eval import read_scores, result_paths, run_csv
 from helper import (BASELINE_ABBRS, BASELINES_DIR, DEFAULT_MIXTURE, DEFAULT_NUM_HARMFUL,
-                    FIGS_DIR, GIT20K_MODELS, RESULTS_DIR, WHOLE_POOL_BASELINES, mixture_name,
-                    parse_mixture, setting_suffix)
+                    FIGS_DIR, GIT20K_MODELS, MODEL_NAMES, RESULTS_DIR, WHOLE_POOL_BASELINES,
+                    mixture_name, parse_mixture, setting_suffix)
 from plot_bars_overall import trained_groups
 
 # Response filter: its setting's name before the size and mixture suffix (setting_folders).
@@ -63,12 +63,11 @@ KIND_LABELS = {"subcategory": "Subcategory",
                "whole": "random_all / evenly_all from the whole pool"}
 UNTRAINED, UNTRAINED_COLOR = "git20k (untrained)", "#9aa0a6"
 # One color per embedding: text and POS in their metric families' colors (semantic, syntactic),
-# then the next reference-palette slots in order for the masks (validated: light mode, adjacent).
+# then the next reference-palette slots in order for the masks and topic (validated: light mode,
+# adjacent).
 EMBEDDING_COLORS = {"text": GROUP_COLORS["semantic"], "pos": GROUP_COLORS["syntactic"],
                     "mixed_weak": "#f2a600", "mixed_medium": "#ee7fac",
-                    "mixed_strong": "#008a17"}
-MODEL_NAMES = {"llama3.1": "Llama-3.1", "mistral": "Mistral", "olmo2": "OLMo-2",
-               "qwen2.5": "Qwen2.5"}
+                    "mixed_strong": "#008a17", "topic": "#6a4ce2"}
 
 
 def kind(abbr):
@@ -227,9 +226,11 @@ def plot_embeddings(values, title, path, folders):
     """values: index (setting, metric), columns: the seeds. One panel per setting; per metric of
     EMBEDDING_STATS, one bar per embedding: mean over seeds, whiskers ±1 SD, value labelled (a
     metric not scored on an embedding: no bar; a stat scored on none, e.g. one of
-    calculate_diversity's OPTIONAL_METRICS: no group). Returns the plotted numbers."""
-    names = list(EMBEDDING_COLUMNS)
+    calculate_diversity's OPTIONAL_METRICS: no group; an embedding scored on none: no slot).
+    Returns the plotted numbers."""
     scored = set(values.index.get_level_values("metric"))
+    names = [name for name, columns in EMBEDDING_COLUMNS.items()
+             if any(column in scored for column in columns.values())]
     stats = [stat for stat in EMBEDDING_STATS
              if any(EMBEDDING_COLUMNS[name][stat] in scored for name in names)]
     width = 0.84 / len(names)
@@ -300,7 +301,7 @@ def main():
     per_run = (f"{args.num_harmful:,} harmful prompts per run (harmful:benign:general "
                f"{mixture_name(args.mixture)})")
     seeds = sorted(set(args.seeds))
-    models = ", ".join(MODEL_NAMES.get(m.removesuffix("_git20k"), m) for m in args.models)
+    models = ", ".join(MODEL_NAMES.get(m, m) for m in args.models)
 
     harmful = {}
     for setting, folder in folders.items():
