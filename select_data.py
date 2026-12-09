@@ -33,7 +33,8 @@ Default datasets (helper.DEFAULT_SELECTION_DATASETS): wildguardmix, wildjailbrea
 merged.
 Vanilla and adversarial rows are never mixed: a subset of --num_harmful rows takes from each stratum its
 natural share (largest remainders), selected from that stratum alone by every method. Every
-method starts from the same --init_size random rows (the same shares; --seed).
+method starts from the same --init_size random rows (the same shares; --seed): by default
+INIT_FRACTION (10%) of the subset, rounded (50 at the default 500; until 2026-12-08 always 50).
 
 Methods (--methods; default all but qdit, kcenter_greedy and novelselect over the whole stratum,
 which their _5k versions replace since 2026-11-29 (the 600-row seed-43 runs have both), and but
@@ -243,6 +244,7 @@ HYBRIDS = {
 # Methods that fill each stratum on its own (a metric scores each group of strata together).
 PER_STRATUM = frozenset(BASELINES) | frozenset(EMBEDDING_BASELINES) | frozenset(HYBRIDS)
 EMBEDDER = "Qwen/Qwen3-Embedding-0.6B"
+INIT_FRACTION = 0.1  # the default --init_size: this share of the subset (--num_harmful)
 RESPONSE_SEPARATOR = "\n\n"  # between the prompt and the response (--with_response)
 # Nemotron prompt sources: Aegis v2 (human-written) and sdg_sscr (synthetic requests in six
 # extreme-harm categories, the card's sdg_sensitive_categories) are plain requests; sdg_jailbreaks
@@ -1521,8 +1523,9 @@ def main():
     parser.add_argument("--num_harmful", type=int, default=DEFAULT_NUM_HARMFUL,
                         help="Subset size: a run's harmful examples "
                              f"(default: {DEFAULT_NUM_HARMFUL})")
-    parser.add_argument("--init_size", type=int, default=50,
-                        help="Random rows every method starts from (default: 50)")
+    parser.add_argument("--init_size", type=int,
+                        help="Random rows every method starts from (default: "
+                             f"{INIT_FRACTION:.0%}% of --num_harmful, rounded)")
     parser.add_argument("--candidates", type=int, default=5000,
                         help="Size of the pool a metric step draws from one stratum (default: 5,000)")
     parser.add_argument("--model", default="qwen2.5_git20k", help="Tokenizer for --max_length")
@@ -1533,6 +1536,8 @@ def main():
     parser.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 1))
     parser.add_argument("--num_proc", type=int, default=8, help="POS-tagging processes")
     args = parser.parse_args()
+    if args.init_size is None:
+        args.init_size = round(INIT_FRACTION * args.num_harmful)
     if not 0 < args.init_size < args.num_harmful:
         parser.error("--init_size must be positive and below --num_harmful")
     if args.mixed_diversity:
