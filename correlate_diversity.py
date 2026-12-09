@@ -4,7 +4,7 @@
     python correlate_diversity.py --results_dir ../results/correlations/refusal_500
 
 A run's harmful score is the harmful Avg row of its scores CSV,
-<results_dir>/seed<S>/<model>/<abbr>.csv: the mean harmful-response rate over the five harm test
+<results_dir>/seed<S>/<model>/<abbr>.csv: the mean harmful-response rate over the six harm test
 sets (eval.py). Each run is paired with the diversity of its own training sample (same group and
 seed: <results_dir>/diversity/<embedder>/seed<S>.csv, from calculate_diversity.py). A point is
 one training group (subcategory, random or evenly):
@@ -50,26 +50,28 @@ from helper import BASELINE_ABBRS, GIT20K_MODELS, STAGE1_DIR, figs_dir
 
 # Names of the embeddings (calculate_diversity.EMBEDDING_COLUMNS) and of their metrics.
 EMBEDDING_LABELS = {"text": "Text", "pos": "POS", "mixed_weak": "Mixed-weak",
-                    "mixed_medium": "Mixed-medium", "mixed_strong": "Mixed-strong"}
+                    "mixed_medium": "Mixed-medium", "mixed_strong": "Mixed-strong",
+                    "topic": "Topic"}
 STAT_LABELS = {"vendi": "Vendi", "distsum_cosine": "DistSum", "novelsum": "NovelSum",
                "cluster_inertia": "Cluster inertia", "knn_cosine_1": "KNN-1",
                "knn_cosine_3": "KNN-3"}
 LABELS = {
     "lexical_hdd↑": "HD-D", "lexical_distinct_2↑": "Distinct-2",
-    "structural_self_bleu_4↓": "POS Self-BLEU-4", "structural_self_bleu_5↓": "POS Self-BLEU-5",
-    "structural_distinct_5↑": "POS Distinct-5", "structural_distinct_6↑": "POS Distinct-6",
+    "syntactic_self_bleu_4↓": "POS Self-BLEU-4", "syntactic_self_bleu_5↓": "POS Self-BLEU-5",
+    "syntactic_distinct_5↑": "POS Distinct-5", "syntactic_distinct_6↑": "POS Distinct-6",
     # The text embedding's metrics keep their bare names, the POS embedding's "POS-embedding".
     **{column: STAT_LABELS[stat] for stat, column in EMBEDDING_COLUMNS["text"].items()},
     **{column: f"POS-embedding {STAT_LABELS[stat]}"
        for stat, column in EMBEDDING_COLUMNS["pos"].items()},
-    "structural_knn_cosine_1↑": "POS KNN-1", "structural_knn_cosine_3↑": "POS KNN-3",
+    "syntactic_knn_cosine_1↑": "POS KNN-1", "syntactic_knn_cosine_3↑": "POS KNN-3",
     **{column: f"{EMBEDDING_LABELS[name]} {STAT_LABELS[stat]}"
        for name, columns in EMBEDDING_COLUMNS.items() if name.startswith("mixed_")
        for stat, column in columns.items()},
 }
 # Categorical slots 1-4 of the reference palette, in its fixed order (4: yellow).
 SLOTS = ("#2a78d6", "#eb6834", "#1baf7a", "#f2a600")
-GROUP_COLORS = dict(zip(("lexical", "semantic", "structural", "mixed"), SLOTS))
+# The metric classes (a metric's name starts with its class; the mixed embeddings' are syntactic).
+GROUP_COLORS = dict(zip(("lexical", "semantic", "syntactic"), SLOTS))
 # Display names of the default embedders' results folders; another embedder shows its folder name.
 EMBEDDERS = {embedding_name(model_id): model_id.split("/")[-1] for model_id in EMBEDDING_MODEL_IDS}
 METHODS = {"pearson": pearsonr, "spearman": spearmanr}
@@ -240,7 +242,7 @@ def plot_seed_bars(table, embedders, title, path):
         for seed, offset, marker in zip(seeds, offsets, SEED_MARKERS):
             ax.scatter(position + offset, rows[seed], marker=marker, s=12, facecolor="white",
                        edgecolor=INK, linewidth=0.8, zorder=4)
-    # Dividers between the lexical, semantic, structural and mixed metrics.
+    # Dividers between the lexical, semantic and syntactic metrics.
     groups = [metric.split("_", 1)[0] for metric in metrics]
     for i in range(1, len(groups)):
         if groups[i] != groups[i - 1]:

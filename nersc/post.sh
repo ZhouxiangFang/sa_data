@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # The CPU stage of a run (nersc/run.sh submits it after the GPU jobs; it also runs anywhere):
-#   nersc/post.sh [--seed SEED] [--num_train N] [--response_label_filter safe|refusal]
+#   nersc/post.sh [--seed SEED] [--num_harmful N] [--mixture H:B:G]
+#                 [--response_label_filter safe|refusal]
 #                 [--selected DATASET [--mixed_diversity]]
 # plot_bars_overall.py for the seed's runs, then (stage 1) correlate_diversity.py over every
 # seed scored.
 set -uo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
-seed=43 response_label_filter=safe num_train="" selected="" mixed=0
+seed=43 response_label_filter=safe num_harmful="" mixture="" selected="" mixed=0
 while (( $# )); do
     case $1 in
-        --seed|--response_label_filter|--num_train|--selected)
+        --seed|--response_label_filter|--num_harmful|--mixture|--selected)
             (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
             printf -v "${1#--}" '%s' "$2"; shift 2 ;;
         --mixed_diversity) mixed=1; shift ;;

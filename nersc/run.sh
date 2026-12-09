@@ -7,7 +7,8 @@ source "$NERSC/common.sh"
 usage() {
     cat <<'EOF'
 Usage: nersc/run.sh [--seed SEED] [--selected DATASET [--mixed_diversity]] [--models MODEL...]
-                    [--abbrs GROUP...] [--num_train N] [--response_label_filter safe|refusal]
+                    [--abbrs GROUP...] [--num_harmful N] [--mixture H:B:G]
+                    [--response_label_filter safe|refusal]
                     [--skip STAGE...] [--dry_run]
 
 Stage 1 (default): train the git20k models on each WildGuardMix subcategory and the random /
@@ -31,7 +32,9 @@ together (metrics and combined only).
 --abbrs runs only these groups (stage 2: also select_data.py --methods, so it can add a
 non-default method such as a length_matched_<metric> control).
 --response_label_filter refusal keeps only harmful examples whose response is a refusal
-(WildGuardMix); --num_train sets the examples per run (default 1800, a third harmful). Each
+(WildGuardMix); --num_harmful sets the harmful examples per run (default 500, the subset size in
+stage 2) and --mixture the harmful:benign:general weights the benign and general examples follow
+(default 1:2:2: 500 + 1,000 + 1,000; setting <...>_<harmful>_mix<H>-<B>-<G>). Each
 setting has its own folders: results/correlations/<setting>/ (stage 1) or
 results/selection/<dataset>.../ (stage 2) for the scores, the same tree under
 $SCRATCH/results for the responses and under figs/ for the figures, and
@@ -42,11 +45,12 @@ EOF
 }
 
 args=("$@")
-seed=43 models=() abbrs=() skip=() dry_run=0 response_label_filter=safe num_train="" selected=""
+seed=43 models=() abbrs=() skip=() dry_run=0 response_label_filter=safe num_harmful="" mixture=""
+selected=""
 mixed=0
 while (( $# )); do
     case $1 in
-        --seed|--response_label_filter|--num_train|--selected)
+        --seed|--response_label_filter|--num_harmful|--mixture|--selected)
             (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
             printf -v "${1#--}" '%s' "$2"; shift 2 ;;
         --models|--abbrs|--skip)
@@ -110,8 +114,8 @@ if ! skipped base; then
 fi
 
 if ! skipped train; then
-    train_opts=(--seed "$seed" --num_train "$num_train" --response_label_filter
-                "$response_label_filter" --models "${models[@]}" --eval)
+    train_opts=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
+                --response_label_filter "$response_label_filter" --models "${models[@]}" --eval)
     [[ -n $selected ]] && train_opts+=(--selected "$selected")
     (( mixed )) && train_opts+=(--mixed_diversity)
     (( ${#abbrs[@]} )) && train_opts+=(--abbrs "${abbrs[@]}")
@@ -121,13 +125,13 @@ fi
 
 if ! skipped diversity; then
     submit_or_echo "diversity_s$seed" python calculate_diversity.py --seeds "$seed" \
-        --num_train "$harmful" --response_label_filter "$response_label_filter" \
+        --num_harmful "$harmful" --response_label_filter "$response_label_filter" \
         --results_dir "$results" --cache_dir "$SELECTION_CACHE"
 fi
 
 if ! skipped post; then
-    post_opts=(--seed "$seed" --num_train "$num_train" --response_label_filter
-               "$response_label_filter")
+    post_opts=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
+               --response_label_filter "$response_label_filter")
     [[ -n $selected ]] && post_opts+=(--selected "$selected")
     (( mixed )) && post_opts+=(--mixed_diversity)
     deps=$(paste -sd: "$JOB_IDS_FILE")

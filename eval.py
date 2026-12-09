@@ -9,7 +9,7 @@ with its prefix cache cleared so they match a run of their own, the responses
 to the safety and overrefusal test sets (eval_safe.py), one greedy generate call
 per benchmark or test set. The model is then released and WildGuard judges the
 safety responses. vLLM runs in batch-invariant mode, so a rerun reproduces the results.
-Safety: harmful-response rate on the harmful prompts of five test sets; overrefusal: refusal
+Safety: harmful-response rate on the harmful prompts of six test sets; overrefusal: refusal
 rate on XSTest's safe prompts and OR-Bench-Hard-1k; IF: IFBench and IFEval (prompt-level loose
 accuracy is the primary metric).
 

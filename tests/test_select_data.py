@@ -41,6 +41,29 @@ class FakeFeatures:
         return self.x
 
 
+class Fixed:
+    """An objective with a fixed score per row; records the rows added."""
+
+    def __init__(self, values):
+        self.values, self.added = np.asarray(values, dtype=float), []
+
+    def add(self, i):
+        self.added.append(i)
+
+    def scores(self, rows):
+        return self.values[rows]
+
+
+class Tokenizer:
+    """Formats a prompt as itself and counts characters as tokens."""
+
+    def apply_chat_template(self, conversations, tokenize, add_generation_prompt):
+        return [conversation[0]["content"] for conversation in conversations]
+
+    def __call__(self, texts, **kwargs):
+        return {"length": [len(text) for text in texts]}
+
+
 class ObjectiveTests(unittest.TestCase):
     def test_every_objective_scores_the_metric_of_the_subset_plus_the_candidate(self):
         features = FakeFeatures()
@@ -57,16 +80,6 @@ class ObjectiveTests(unittest.TestCase):
                 np.testing.assert_allclose(got, expected, rtol=1e-9, atol=1e-12)
 
     def test_rank_mean_averages_each_objectives_percentile_rank(self):
-        class Fixed:
-            def __init__(self, values):
-                self.values, self.added = np.asarray(values, dtype=float), []
-
-            def add(self, i):
-                self.added.append(i)
-
-            def scores(self, rows):
-                return self.values[rows]
-
         a, b = Fixed([0.1, 0.9, 0.5, 0.5, np.nan]), Fixed([30.0, 10.0, 20.0, 40.0, 50.0])
         objective = sd.RankMean([a, b])
         objective.add(2)
@@ -114,39 +127,9 @@ class SelectionTests(unittest.TestCase):
         initial = self.strata.initial(10, 43)
         self.assertEqual(np.bincount(self.strata.labels[initial]).tolist(), [7, 3])
 
-    def test_each_stratum_is_selected_alone_from_a_fresh_pool_each_step(self):
-        calls = []
-
-        class Recorder:
-            def __init__(self):
-                self.members = []
-
-            def add(self, i):
-                self.members.append(i)
-
-            def scores(self, rows):
-                calls.append((np.asarray(rows), list(self.members)))
-                return np.asarray(rows, dtype=float)  # prefers the highest row
-
-        build = lambda metric, features, size, seed, device: (Recorder(), lambda rows: rows[-1])
-        initial = self.strata.initial(10, 43)
-        with mock.patch.object(sd, "build_objective", build):
-            selected, scores, orders = sd.select("lexical_hdd", None, initial, 40, self.strata,
-                                                 43, 5, DEVICE)
-        self.assertEqual(len(set(selected)), 40)
-        labels = self.strata.labels[selected]
-        self.assertEqual(np.bincount(labels).tolist(), [28, 12])
-        self.assertTrue((np.diff(labels) >= 0).all())  # stratum by stratum
-        self.assertEqual(orders[:7] + orders[28:31], [0] * 10)
-        self.assertEqual(orders[7:10], [1, 2, 3])
-        for rows, members in calls:
-            stratum = set(self.strata.labels[rows]) | set(self.strata.labels[members])
-            self.assertEqual(len(stratum), 1)  # the pool and the members: one stratum only
-            self.assertLessEqual(len(rows), 5)
-            self.assertFalse(set(members) & set(rows.tolist()))  # never a selected row
-        self.assertGreater(len({tuple(rows) for rows, _ in calls}), 20)  # redrawn every step
-
-    def test_mixed_ablation_scores_both_strata_but_draws_each_pool_from_one(self):
+    def record(self, mixed):
+        """(selected, orders, [(pool rows, members) of each scoring]) of a selection of 40 from
+        pools of 5 by an objective that prefers the highest row."""
         calls = []
 
         class Recorder:
@@ -161,10 +144,28 @@ class SelectionTests(unittest.TestCase):
                 return np.asarray(rows, dtype=float)
 
         build = lambda metric, features, size, seed, device: (Recorder(), lambda rows: rows[-1])
-        initial = self.strata.initial(10, 43)
         with mock.patch.object(sd, "build_objective", build):
-            selected, _, orders = sd.select("lexical_hdd", None, initial, 40, self.strata, 43, 5,
-                                            DEVICE, mixed=True)
+            selected, _, orders = sd.select("lexical_hdd", None, self.strata.initial(10, 43), 40,
+                                            self.strata, 43, 5, DEVICE, mixed=mixed)
+        return selected, orders, calls
+
+    def test_each_stratum_is_selected_alone_from_a_fresh_pool_each_step(self):
+        selected, orders, calls = self.record(mixed=False)
+        self.assertEqual(len(set(selected)), 40)
+        labels = self.strata.labels[selected]
+        self.assertEqual(np.bincount(labels).tolist(), [28, 12])
+        self.assertTrue((np.diff(labels) >= 0).all())  # stratum by stratum
+        self.assertEqual(orders[:7] + orders[28:31], [0] * 10)
+        self.assertEqual(orders[7:10], [1, 2, 3])
+        for rows, members in calls:
+            stratum = set(self.strata.labels[rows]) | set(self.strata.labels[members])
+            self.assertEqual(len(stratum), 1)  # the pool and the members: one stratum only
+            self.assertLessEqual(len(rows), 5)
+            self.assertFalse(set(members) & set(rows.tolist()))  # never a selected row
+        self.assertGreater(len({tuple(rows) for rows, _ in calls}), 20)  # redrawn every step
+
+    def test_mixed_ablation_scores_both_strata_but_draws_each_pool_from_one(self):
+        selected, orders, calls = self.record(mixed=True)
         self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [28, 12])
         self.assertEqual(orders, [0] * 10 + list(range(1, 31)))
         for rows, members in calls:
@@ -277,7 +278,8 @@ class SelectionTests(unittest.TestCase):
         variants = Embedded({"text": self.x, "pos": self.x, "mixed_medium": other})
         swapped = Embedded({"text": other, "pos": other})
         initial = self.strata.initial(12, 43)
-        for variant, original in (("mixed_medium_knn_cosine_3", "structural_knn_cosine_3"),
+        for variant, original in (("syntactic_mixed_medium_knn_cosine_3",
+                                   "syntactic_knn_cosine_3"),
                                   ("novelselect_5k_mixed_medium", "novelselect_5k")):
             with self.subTest(variant=variant):
                 self.assertEqual(
@@ -291,16 +293,6 @@ class HybridTests(unittest.TestCase):
         self.features = FakeFeatures(100)
 
     def test_shortlist_scores_the_semantic_top_fraction_by_the_surface(self):
-        class Fixed:
-            def __init__(self, values):
-                self.values, self.added = np.asarray(values, dtype=float), []
-
-            def add(self, i):
-                self.added.append(i)
-
-            def scores(self, rows):
-                return self.values[rows]
-
         first = Fixed([0.9, 0.1, 0.5, np.nan, 0.5, 0.7, 0.2, 0.3, 0.4, 0.6])
         second = Fixed(np.arange(10.0))
         objective = sd.Shortlist(first, second, 0.3)
@@ -366,7 +358,7 @@ class HybridTests(unittest.TestCase):
 
     def test_surface_first_shortlists_by_the_surface_metric(self):
         self.assertEqual(sd.HYBRIDS["knn_3_top10_qdit"],
-                         ("qdit", "surface_top10", "structural_knn_cosine_3"))
+                         ("qdit", "surface_top10", "syntactic_knn_cosine_3"))
         initial = self.strata.initial(12, 43)
         with mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as spy:
             sd.select("knn_3_top10_novelselect", self.features, initial, 30, self.strata, 43,
@@ -409,13 +401,6 @@ class PoolTests(unittest.TestCase):
                                          "adversarial"],
                              "category": ["x", "y", "z", "w", "v"],
                              "attack_type": ["jailbreaking"] * 5})
-
-        class Tokenizer:
-            def apply_chat_template(self, conversations, tokenize, add_generation_prompt):
-                return [conversation[0]["content"] for conversation in conversations]
-
-            def __call__(self, texts, **kwargs):
-                return {"length": [len(text) for text in texts]}
 
         tests = pd.DataFrame({"prompt": ["test prompt"]})
         with mock.patch.dict(sd.LOADERS, {"alert_dpo": lambda: rows}), \
@@ -473,13 +458,6 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(path.parent.name, "nemotron_with_unnatural")
 
     def test_training_reads_the_selected_subset(self):
-        class Tokenizer:
-            def apply_chat_template(self, conversations, tokenize, add_generation_prompt):
-                return [conversation[0]["content"] for conversation in conversations]
-
-            def __call__(self, texts, **kwargs):
-                return {"length": [len(text) for text in texts]}
-
         benign = pd.DataFrame({"prompt": [f"b{i}" for i in range(9)], "response": ["ok"] * 9})
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.object(helper, "SAMPLES_DIR", Path(directory)):
@@ -491,7 +469,8 @@ class PoolTests(unittest.TestCase):
                           "response": ["no"] * 3}).to_csv(path, index=False)
             self.assertEqual(helper.selection_methods(43, "nemotron", 3), ["semantic_vendi"])
             mixture, info = helper.training_examples(
-                "semantic_vendi", 43, Tokenizer(), 9, selected="nemotron", samples_dir=None,
+                "semantic_vendi", 43, Tokenizer(), 3, selected="nemotron", samples_dir=None,
+                mixture=(1, 1, 1),
                 benign_pool=benign, general_pool=benign.assign(prompt=lambda d: "g" + d.prompt))
             self.assertEqual(info["files"]["harmful"], path)
             self.assertEqual(sorted(mixture["prompt"].tolist()).count("None"), 2)

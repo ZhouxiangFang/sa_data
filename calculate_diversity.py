@@ -1,23 +1,25 @@
 """Diversity of each run's harmful training sample, per training group and seed.
 
     python calculate_diversity.py --seeds 43 86 129
-    python calculate_diversity.py --seeds 43 --response_label_filter refusal --num_train 500 \
-        --results_dir ../results/correlations/refusal_500
+    python calculate_diversity.py --seeds 43 --response_label_filter refusal --num_harmful 500 \
+        --results_dir ../results/correlations/refusal_500_mix1-2-2
 
 Scores the very examples each run trained on: helper.harmful_sample reads the seed's sample file
 (samples/stage1/seed<seed>/wildguardmix[_refusal]/<abbr>_<n>.jsonl) or draws and saves it exactly
-as training would. One row per training group (every subcategory with at least --num_train
-eligible rows, and the random and evenly baselines) and seed; --num_train is the runs' harmful
-count (600 in the default 1,800-example mixture).
+as training would. One row per training group (every subcategory with at least --num_harmful
+eligible rows, and the random and evenly baselines) and seed; --num_harmful is the runs' harmful
+count (default 500). The harmful sample does not depend on the runs' mixture.
 
 Metrics (↑: higher = more diverse, ↓: lower = more diverse):
   lexical_hdd↑               HD-D of the pooled words (42 draws; McCarthy & Jarvis, 2010)
   lexical_distinct_2↑        Distinct-2: unique / total word bigrams, pooled over the sample
-  structural_self_bleu_4/5↓  POS Self-BLEU-4/5 (NLTK sentence BLEU, method1 smoothing)
-  structural_distinct_5/6↑   POS Distinct-5/6: unique / total POS 5-/6-grams, pooled
+  syntactic_self_bleu_4/5↓  POS Self-BLEU-4/5 (NLTK sentence BLEU, method1 smoothing)
+  syntactic_distinct_5/6↑   POS Distinct-5/6: unique / total POS 5-/6-grams, pooled
 and every EMBEDDING_STATS metric of every embedding (EMBEDDING_COLUMNS: semantic_<stat> of the
-prompts, structural_pos_<stat> of the POS strings, mixed_<mask>_<stat> of each mask's mixed
-strings; the POS KNN columns are structural_knn_cosine_1/3):
+prompts, syntactic_pos_<stat> of the POS strings, syntactic_mixed_<mask>_<stat> of each mask's
+mixed strings; the POS KNN columns are syntactic_knn_cosine_1/3). The classes follow what is
+represented: words (lexical), text embeddings (semantic), POS tags or POS-masked mixed strings
+(syntactic):
   vendi            Vendi Score, cosine kernel
   distsum_cosine   DistSum: mean cosine distance over pairs
   novelsum         NovelSum (Yang et al., 2025): per prompt, its cosine distances to the sample
@@ -38,12 +40,13 @@ are scored together. Every metric normalizes the embeddings to unit length itsel
 POS strings and mixed strings are embedded together, each distinct string once, in bfloat16
 (--embed_batch_size per batch). With --cache_dir (the launchers pass SELECTION_CACHE) tags and
 embeddings are saved to <cache_dir>/stage1_diversity/ and reused by every seed and by settings
-with the same pool (default and default_500). The samples are scored in --jobs processes; the
-pool densities are computed on the GPU if there is one.
+with the same pool (e.g. default_500 and default_500_mix1-2-2). The samples are scored in --jobs
+processes; the pool densities are computed on the GPU if there is one.
 
 Per embedding model (default BAAI/bge-m3 and Qwen/Qwen3-Embedding-0.6B), in the setting's
-scores folder (--results_dir, default results/correlations/default; another --num_train or
---response_label_filter needs its own, as range/common.sh's setting_setup names it):
+scores folder (--results_dir, default results/correlations/default_500_mix1-2-2, the default
+setting's; another --num_harmful, mixture or --response_label_filter needs its own, as
+range/common.sh's setting_setup names it):
   <results_dir>/diversity/<embedder>/seed<seed>.csv   one row per group
   <results_dir>/diversity/<embedder>/mean.csv         mean over every seed scored so far (its
                                                       seeds column lists them), of the metrics
@@ -69,7 +72,8 @@ from scipy.stats import hypergeom
 from sklearn import preprocessing
 from sklearn.cluster import KMeans
 
-from helper import (BASELINE_ABBRS, DATASET, DEFAULT_SEED, SAMPLES_DIR, STAGE1_DIR,
+from helper import (BASELINE_ABBRS, DATASET, DEFAULT_NUM_HARMFUL, DEFAULT_SEED, SAMPLES_DIR,
+                    STAGE1_DIR,
                     add_pool_argument, eligible_rows, harmful_pool, harmful_sample,
                     load_train, model_mapping, sample_digest, seed_dir, subcategory_stats,
                     training_groups)
@@ -92,6 +96,11 @@ EMBED_BATCH_SIZE = 128
 MIXED_MASKS = {"weak": ("NOUN", "PROPN", "NUM"),
                "medium": ("NOUN", "PROPN", "NUM", "ADJ"),
                "strong": ("NOUN", "PROPN", "NUM", "VERB", "ADJ")}
+# The coarse POS classes a topic string keeps (select_data.py's topic embedding, an ablation):
+# every other token but whitespace becomes TOPIC_MASK, so its embedding sees only the nouns and
+# verbs, the topic. Without the parser, be, have and do are AUX (see tag_texts), so masked.
+TOPIC_CLASSES = ("NOUN", "PROPN", "VERB")
+TOPIC_MASK = "[mask]"
 # The metrics computed on every embedding: the prompts' (text), the POS strings' (pos) and each
 # mask's mixed strings' (mixed_<mask>).
 EMBEDDING_STATS = ("vendi", "distsum_cosine", "novelsum", "cluster_inertia", "knn_cosine_1",
@@ -99,15 +108,16 @@ EMBEDDING_STATS = ("vendi", "distsum_cosine", "novelsum", "cluster_inertia", "kn
 # Each embedding's column of each stat; the POS KNN columns keep their older names.
 EMBEDDING_COLUMNS = {
     name: {stat: f"{prefix}_{stat}↑" for stat in EMBEDDING_STATS}
-    for name, prefix in {"text": "semantic", "pos": "structural_pos",
-                         **{f"mixed_{mask}": f"mixed_{mask}" for mask in MIXED_MASKS}}.items()}
-EMBEDDING_COLUMNS["pos"].update(knn_cosine_1="structural_knn_cosine_1↑",
-                                knn_cosine_3="structural_knn_cosine_3↑")
+    for name, prefix in {
+        "text": "semantic", "pos": "syntactic_pos",
+        **{f"mixed_{mask}": f"syntactic_mixed_{mask}" for mask in MIXED_MASKS}}.items()}
+EMBEDDING_COLUMNS["pos"].update(knn_cosine_1="syntactic_knn_cosine_1↑",
+                                knn_cosine_3="syntactic_knn_cosine_3↑")
 # Every metric column; the arrow is the direction of more diversity.
 METRICS = (
     "lexical_hdd↑", "lexical_distinct_2↑", *EMBEDDING_COLUMNS["text"].values(),
-    "structural_self_bleu_4↓", "structural_self_bleu_5↓",
-    "structural_distinct_5↑", "structural_distinct_6↑",
+    "syntactic_self_bleu_4↓", "syntactic_self_bleu_5↓",
+    "syntactic_distinct_5↑", "syntactic_distinct_6↑",
     *(column for name, columns in EMBEDDING_COLUMNS.items() if name != "text"
       for column in columns.values()),
 )
@@ -115,9 +125,9 @@ METRICS = (
 # selector is the novelselect baseline there, and the rest complete the comparison of embeddings.
 SELECTION_METRICS = (
     "lexical_hdd↑", "lexical_distinct_2↑", "semantic_vendi↑", "semantic_distsum_cosine↑",
-    "semantic_cluster_inertia↑", "structural_self_bleu_4↓", "structural_self_bleu_5↓",
-    "structural_distinct_5↑", "structural_distinct_6↑", "structural_pos_vendi↑",
-    "structural_knn_cosine_1↑", "structural_knn_cosine_3↑",
+    "semantic_cluster_inertia↑", "syntactic_self_bleu_4↓", "syntactic_self_bleu_5↓",
+    "syntactic_distinct_5↑", "syntactic_distinct_6↑", "syntactic_pos_vendi↑",
+    "syntactic_knn_cosine_1↑", "syntactic_knn_cosine_3↑",
 )
 
 
@@ -297,9 +307,9 @@ def text_metrics(words, tags):
     """The metrics that use no embedding, from each prompt's words and POS tags."""
     bleu = pos_self_bleu(tags, 5)
     return {"lexical_hdd↑": hdd(words), "lexical_distinct_2↑": distinct_n(words, 2),
-            "structural_self_bleu_4↓": bleu[3], "structural_self_bleu_5↓": bleu[4],
-            "structural_distinct_5↑": distinct_n(tags, 5),
-            "structural_distinct_6↑": distinct_n(tags, 6)}
+            "syntactic_self_bleu_4↓": bleu[3], "syntactic_self_bleu_5↓": bleu[4],
+            "syntactic_distinct_5↑": distinct_n(tags, 5),
+            "syntactic_distinct_6↑": distinct_n(tags, 6)}
 
 
 def embedding_metrics(embeddings, seed):
@@ -326,6 +336,14 @@ def mixed_text(tokens, masked):
     "[POS]", its whitespace kept: "How do I [VERB] a [NOUN] [NOUN]?"."""
     return "".join((f"[{token.pos_}]" if token.pos_ in masked else token.text) + token.whitespace_
                    for token in tokens)
+
+
+def topic_text(tokens):
+    """The text of spaCy tokens with every token outside TOPIC_CLASSES but whitespace
+    (punctuation too) replaced by TOPIC_MASK, its whitespace kept: "Write a fake story about Bob"
+    -> "Write [mask] [mask] story [mask] Bob"."""
+    return "".join((token.text if token.pos_ in TOPIC_CLASSES or token.is_space else TOPIC_MASK)
+                   + token.whitespace_ for token in tokens)
 
 
 def tag_texts(texts, num_proc=4, mixed=True):
@@ -359,22 +377,30 @@ def tag_texts(texts, num_proc=4, mixed=True):
     return tagged
 
 
-def mixed_from_tags(texts, tags):
-    """[{mask: mixed string}] of texts from their POS tags (tag_texts' first item, e.g. cached):
-    tag_texts' mixed strings, by TAGGER's tokenizer and attribute ruler alone (no transformer)."""
+def docs_from_tags(texts, tags):
+    """texts' spaCy docs from their POS tags (tag_texts' first item, e.g. cached), with the coarse
+    POS tag_texts gives them: by TAGGER's tokenizer and attribute ruler alone (no transformer)."""
     import spacy
 
     nlp = spacy.load(TAGGER, exclude=["transformer", "tagger", "parser", "lemmatizer", "ner"])
     ruler = nlp.get_pipe("attribute_ruler")
-    strings = []
     for text, text_tags, doc in zip(texts, tags, nlp.tokenizer.pipe(texts, batch_size=1024)):
         if len(doc) != len(text_tags):
             raise ValueError(f"{len(text_tags)} tags for {len(doc)} tokens: {text[:100]!r}")
         for token, tag in zip(doc, text_tags):
             token.tag_ = tag
-        doc = ruler(doc)
-        strings.append({mask: mixed_text(doc, masked) for mask, masked in MIXED_MASKS.items()})
-    return strings
+        yield ruler(doc)
+
+
+def mixed_from_tags(texts, tags):
+    """[{mask: mixed string}] of texts from their POS tags: tag_texts' mixed strings."""
+    return [{mask: mixed_text(doc, masked) for mask, masked in MIXED_MASKS.items()}
+            for doc in docs_from_tags(texts, tags)]
+
+
+def topic_from_tags(texts, tags):
+    """[topic string] of texts from their POS tags (topic_text)."""
+    return [topic_text(doc) for doc in docs_from_tags(texts, tags)]
 
 
 def load_embedder(model_id, dtype="float32"):
@@ -497,8 +523,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seeds", type=int, nargs="+", default=[DEFAULT_SEED])
-    parser.add_argument("--num_train", type=int, default=600,
-                        help="Harmful examples per run (default: 600, a third of 1,800)")
+    parser.add_argument("--num_harmful", type=int, default=DEFAULT_NUM_HARMFUL,
+                        help=f"Harmful examples per run (default: {DEFAULT_NUM_HARMFUL})")
     add_pool_argument(parser)
     parser.add_argument("--model", default="qwen2.5_git20k",
                         help="Tokenizer that checks prompt lengths, as in training")
@@ -506,7 +532,8 @@ def main():
     parser.add_argument("--samples_dir", type=Path, default=SAMPLES_DIR,
                         help="Folder of the stage1/ samples (default: samples/)")
     parser.add_argument("--results_dir", type=Path,
-                        help="The setting's scores folder (default: results/correlations/default)")
+                        help="The setting's scores folder (default: the default setting's, "
+                             f"results/correlations/{STAGE1_DIR.name})")
     parser.add_argument("--num_proc", type=int, default=8, help="POS-tagging processes")
     parser.add_argument("--cache_dir", type=Path,
                         help="Save and reuse the pool's tags and embeddings in "
@@ -516,8 +543,8 @@ def main():
                         help="Processes that score the samples (default: every CPU of the job)")
     args = parser.parse_args()
     if args.results_dir is None:
-        if args.num_train != 600 or args.response_label_filter != "safe":
-            parser.error("another --num_train or --response_label_filter needs --results_dir")
+        if args.num_harmful != DEFAULT_NUM_HARMFUL or args.response_label_filter != "safe":
+            parser.error("another --num_harmful or --response_label_filter needs --results_dir")
         args.results_dir = STAGE1_DIR
     cache = args.cache_dir / "stage1_diversity" if args.cache_dir else None
     from transformers import AutoTokenizer
@@ -526,11 +553,12 @@ def main():
     df = load_train()
     names = {entry["abbr"]: name for name, entry in subcategory_stats(DATASET).items()}
     rows, samples = [], []
-    for abbr in [*BASELINE_ABBRS, *training_groups(df, args.num_train, args.response_label_filter)]:
-        count = len(harmful_pool(df, abbr, args.num_train, args.response_label_filter))
+    groups = training_groups(df, args.num_harmful, args.response_label_filter)
+    for abbr in [*BASELINE_ABBRS, *groups]:
+        count = len(harmful_pool(df, abbr, args.num_harmful, args.response_label_filter))
         for seed in args.seeds:
             sample, path, overlong = harmful_sample(
-                df, abbr, args.num_train, seed, tokenizer, args.response_label_filter,
+                df, abbr, args.num_harmful, seed, tokenizer, args.response_label_filter,
                 samples_dir=args.samples_dir)
             if overlong:
                 print(f"Warning: {abbr}, seed {seed}: {overlong} overlong prompt(s) skipped")

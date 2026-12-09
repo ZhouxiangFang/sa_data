@@ -1,30 +1,33 @@
-"""Stage-1 summary figures: safe vs refusal responses at 500 harmful prompts per run.
+"""Stage-1 summary figures: safe vs refusal responses at --num_harmful harmful prompts per run.
 
     python plot_stage1_summary.py
 
-For each response filter (safe: results/correlations/default_500, refusal: refusal_500), a bar
+For each response filter (safe: results/correlations/default<suffix>, refusal:
+refusal<suffix>, the suffix helper.setting_suffix of --num_harmful and --mixture: by default
+500 harmful at 1:2:2, default_500_mix1-2-2 and refusal_500_mix1-2-2; --mixture 1:1:1:
+default_500 and refusal_500), a bar
 chart of every trained WildGuardMix subset's harmful score, least harmful first: the
 subcategories and random and evenly drawn from those training subcategories (--whole_pool: also
 random_all and evenly_all, drawn from the whole eligible pool). A bar is the average of the
 models' harmful Avg score, mean over seeds; whiskers: SD across seeds. A grey bar on the left
 gives the untrained starting models' (git20k, from --baseline_dir) average, for reference.
 
-Then one chart of each diversity metric's correlation with the harmful score, safe responses on
-top and refusal below, grouped into lexical, semantic, structural and mixed metrics (within
-each, the strongest correlation averaged over the two filters first), with the
-Qwen3-Embedding-0.6B embeddings (--embedder; stage 2's embedder). As in correlate_diversity.py's
-correlations.png: the average model, per seed (Pearson + Spearman) / 2 across that setting's
-correlation groups (the subcategories, random and evenly), mean over the --seeds, whiskers ±1 SD.
-Negative: more diverse training data, less harmful model. The average model is over the models
-correlate_diversity.py was run with (correlations.csv), which the caption names.
+Then one chart of each diversity metric's correlation with the harmful score, safe responses on top
+and refusal below, grouped into lexical, semantic and syntactic metrics (the mixed embeddings'
+metrics are syntactic; within each class, the strongest correlation averaged over the two filters
+first), with the Qwen3-Embedding-0.6B embeddings (--embedder; stage 2's embedder). As in
+correlate_diversity.py's correlations.png: the average model, per seed (Pearson + Spearman) / 2
+across that setting's correlation groups (the subcategories, random and evenly), mean over the
+--seeds, whiskers ±1 SD. Negative: more diverse training data, less harmful model. The average model
+is over the models correlate_diversity.py was run with (correlations.csv), which the caption names.
 
 Then the same correlations arranged by metric (embeddings.png): for each metric computed on
 embeddings (Vendi, DistSum, NovelSum, cluster inertia, KNN-1, KNN-3), one bar per embedding (text,
 POS, mixed-weak, mixed-medium, mixed-strong), safe on top and refusal below.
 
-Writes to figs/correlations/summary_500/: harmful_safe.png, harmful_refusal.png,
-correlations.png, embeddings.png, and harmful.csv, correlations.csv and embeddings.csv with every
-plotted number.
+Writes to figs/correlations/summary<suffix>/ (default summary_500_mix1-2-2): harmful_safe.png,
+harmful_refusal.png, correlations.png, embeddings.png, and harmful.csv, correlations.csv and
+embeddings.csv with every plotted number.
 """
 
 import argparse
@@ -44,22 +47,24 @@ from calculate_diversity import EMBEDDING_COLUMNS, EMBEDDING_STATS
 from correlate_diversity import (EMBEDDING_LABELS, GRID, GROUP_COLORS, INK, LABELS, METRICS,
                                  MUTED, SLOTS, STAT_LABELS, embedder_label, style)
 from eval import read_scores, result_paths, run_csv
-from helper import (BASELINE_ABBRS, BASELINES_DIR, FIGS_DIR, GIT20K_MODELS, RESULTS_DIR,
-                    WHOLE_POOL_BASELINES)
+from helper import (BASELINE_ABBRS, BASELINES_DIR, DEFAULT_MIXTURE, DEFAULT_NUM_HARMFUL,
+                    FIGS_DIR, GIT20K_MODELS, RESULTS_DIR, WHOLE_POOL_BASELINES, mixture_name,
+                    parse_mixture, setting_suffix)
 from plot_bars_overall import trained_groups
 
-SETTINGS = {"safe": "default_500", "refusal": "refusal_500"}
+# Response filter: its setting's name before the size and mixture suffix (setting_folders).
+SETTINGS = {"safe": "default", "refusal": "refusal"}
 SEEDS = (43, 86, 129)
-FAMILIES = ("lexical", "semantic", "structural", "mixed")
+FAMILIES = ("lexical", "semantic", "syntactic")
 # Bar colors: subcategories, baselines from the training subcategories, from the whole pool.
 KIND_COLORS = {"subcategory": SLOTS[0], "filtered": SLOTS[1], "whole": SLOTS[2]}
 KIND_LABELS = {"subcategory": "Subcategory",
                "filtered": "random / evenly from the training subcategories",
                "whole": "random_all / evenly_all from the whole pool"}
 UNTRAINED, UNTRAINED_COLOR = "git20k (untrained)", "#9aa0a6"
-# One color per embedding: text and POS in their metric families' colors (semantic, structural),
+# One color per embedding: text and POS in their metric families' colors (semantic, syntactic),
 # then the next reference-palette slots in order for the masks (validated: light mode, adjacent).
-EMBEDDING_COLORS = {"text": GROUP_COLORS["semantic"], "pos": GROUP_COLORS["structural"],
+EMBEDDING_COLORS = {"text": GROUP_COLORS["semantic"], "pos": GROUP_COLORS["syntactic"],
                     "mixed_weak": "#f2a600", "mixed_medium": "#ee7fac",
                     "mixed_strong": "#008a17"}
 MODEL_NAMES = {"llama3.1": "Llama-3.1", "mistral": "Mistral", "olmo2": "OLMo-2",
@@ -149,11 +154,18 @@ def load_correlations(results_dir, embedder, seeds):
             int(table["n_groups"].max()), models)
 
 
-def setting_panels(figsize):
-    """One styled panel per setting (safe on top), sharing both axes."""
-    fig, axes = plt.subplots(len(SETTINGS), 1, figsize=figsize, sharex=True, sharey=True,
+def setting_folders(num_harmful, mixture):
+    """{response filter: its setting's folder name} (range/common.sh's setting_setup)."""
+    return {setting: base + setting_suffix(num_harmful, mixture)
+            for setting, base in SETTINGS.items()}
+
+
+def setting_panels(figsize, folders):
+    """One styled panel per setting (safe on top), sharing both axes; folders:
+    setting_folders."""
+    fig, axes = plt.subplots(len(folders), 1, figsize=figsize, sharex=True, sharey=True,
                              layout="constrained")
-    for ax, (setting, folder) in zip(axes, SETTINGS.items()):
+    for ax, (setting, folder) in zip(axes, folders.items()):
         ax.axhline(0, color=MUTED, linewidth=1, zorder=1)
         ax.set_title(f"{setting.title()} responses ({folder})", loc="left", fontsize=11.5,
                      color=INK)
@@ -170,7 +182,7 @@ def save(fig, title, path):
     print(f"Saved {path}")
 
 
-def plot_correlations(values, title, path):
+def plot_correlations(values, title, path, folders):
     """values: index (setting, metric), columns: the seeds. One panel per setting, one bar per
     metric in its family's color. Within each family the metrics are ranked by their seed-mean
     correlation averaged over the settings, strongest (most negative) first."""
@@ -183,7 +195,8 @@ def plot_correlations(values, title, path):
                            for i, family in enumerate(families)])
     x = np.arange(len(metrics)) + 0.7 * np.cumsum(new_family)  # a gap between the families
     colors = [GROUP_COLORS[family] for family in families]
-    fig, axes = setting_panels((max(12, 0.42 * len(metrics) + 2), 3.5 * len(SETTINGS) + 1.6))
+    fig, axes = setting_panels((max(12, 0.42 * len(metrics) + 2), 3.5 * len(SETTINGS) + 1.6),
+                               folders)
     for ax, setting in zip(axes, SETTINGS):
         rows = values.loc[setting].reindex(metrics)
         mean, sd = rows.mean(axis=1), rows.std(axis=1).fillna(0)
@@ -210,14 +223,14 @@ def plot_correlations(values, title, path):
     save(fig, title, path)
 
 
-def plot_embeddings(values, title, path):
+def plot_embeddings(values, title, path, folders):
     """values: index (setting, metric), columns: the seeds. One panel per setting; per metric of
     EMBEDDING_STATS, one bar per embedding: mean over seeds, whiskers ±1 SD, value labelled (a
     metric not scored on an embedding: no bar). Returns the plotted numbers."""
     names = list(EMBEDDING_COLUMNS)
     width = 0.84 / len(names)
     x = np.arange(len(EMBEDDING_STATS))
-    fig, axes = setting_panels((12, 3.6 * len(SETTINGS) + 1.5))
+    fig, axes = setting_panels((12, 3.6 * len(SETTINGS) + 1.5), folders)
     rows = []
     for ax, setting in zip(axes, SETTINGS):
         for i, name in enumerate(names):
@@ -261,8 +274,13 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seeds", type=int, nargs="+", default=list(SEEDS))
     parser.add_argument("--models", nargs="+", default=list(GIT20K_MODELS))
+    parser.add_argument("--num_harmful", type=int, default=DEFAULT_NUM_HARMFUL,
+                        help=f"Harmful examples per run (default {DEFAULT_NUM_HARMFUL})")
+    parser.add_argument("--mixture", type=parse_mixture, default=DEFAULT_MIXTURE,
+                        help="harmful:benign:general of the runs (default "
+                             f"{mixture_name(DEFAULT_MIXTURE)})")
     parser.add_argument("--output_dir", type=Path,
-                        default=FIGS_DIR / "correlations" / "summary_500")
+                        help="Default: figs/correlations/summary<setting suffix>")
     parser.add_argument("--embedder", default="qwen3-embedding-0.6b",
                         help="Results folder name of the embedder (default: qwen3-embedding-0.6b)")
     parser.add_argument("--baseline_dir", type=Path, default=BASELINES_DIR,
@@ -271,12 +289,17 @@ def main():
                         help="Also plot random_all and evenly_all (the baselines over the whole "
                              "eligible pool)")
     args = parser.parse_args()
+    suffix = setting_suffix(args.num_harmful, args.mixture)
+    folders = setting_folders(args.num_harmful, args.mixture)
+    args.output_dir = args.output_dir or FIGS_DIR / "correlations" / f"summary{suffix}"
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    per_run = (f"{args.num_harmful:,} harmful prompts per run (harmful:benign:general "
+               f"{mixture_name(args.mixture)})")
     seeds = sorted(set(args.seeds))
     models = ", ".join(MODEL_NAMES.get(m.removesuffix("_git20k"), m) for m in args.models)
 
     harmful = {}
-    for setting, folder in SETTINGS.items():
+    for setting, folder in folders.items():
         per_seed = load_harmful(RESULTS_DIR / "correlations" / folder, args.models, seeds,
                                 args.whole_pool)
         harmful[setting] = per_seed.assign(mean=per_seed.mean(axis=1), sd=per_seed.std(axis=1))
@@ -288,7 +311,7 @@ def main():
         plot_harmful(
             table, untrained,
             f"WildGuardMix, {setting} responses: harmful score by training subset",
-            f"500 harmful prompts per run · average of {len(args.models)} models ({models}) · "
+            f"{per_run} · average of {len(args.models)} models ({models}) · "
             f"mean over seeds {', '.join(map(str, seeds))}, least harmful first",
             ylim, args.output_dir / f"harmful_{setting}.png")
     rows = pd.concat({setting: table for setting, table in harmful.items()},
@@ -301,7 +324,7 @@ def main():
     rows.to_csv(args.output_dir / "harmful.csv", index=False, float_format="%.3f")
 
     tables, groups, correlated = {}, set(), set()
-    for setting, folder in SETTINGS.items():
+    for setting, folder in folders.items():
         tables[setting], n_groups, setting_models = load_correlations(
             RESULTS_DIR / "correlations" / folder, args.embedder, seeds)
         groups.add(n_groups)
@@ -312,11 +335,11 @@ def main():
     n_models = "/".join(str(n) for n in sorted({len(m) for m in correlated}))
     values = pd.concat(tables, names=["setting"])
     caption = (f"{embedder_label(args.embedder)} embeddings; average of {n_models} models, "
-               f"{'/'.join(map(str, sorted(groups)))} groups, 500 harmful per run; bars: mean "
+               f"{'/'.join(map(str, sorted(groups)))} groups, {per_run}; bars: mean "
                f"over seeds {', '.join(map(str, seeds))}, whiskers ±1 SD). Negative = more "
                "diverse, less harmful.")
     plot_correlations(values, f"Training-data diversity vs. harmful score ({caption}",
-                      args.output_dir / "correlations.png")
+                      args.output_dir / "correlations.png", folders)
     summary = values.assign(mean=values.mean(axis=1), sd=values.std(axis=1)).reset_index()
     summary.insert(1, "embedder", args.embedder)
     summary.insert(3, "family", summary["metric"].str.split("_").str[0])
@@ -324,7 +347,7 @@ def main():
     summary.to_csv(args.output_dir / "correlations.csv", index=False, float_format="%.4f")
     by_embedding = plot_embeddings(
         values, f"Each embedding metric on each embedding: correlation with the harmful score "
-        f"({caption}", args.output_dir / "embeddings.png")
+        f"({caption}", args.output_dir / "embeddings.png", folders)
     by_embedding.to_csv(args.output_dir / "embeddings.csv", index=False, float_format="%.4f")
     print(f"Saved harmful.csv, correlations.csv and embeddings.csv in {args.output_dir}")
 

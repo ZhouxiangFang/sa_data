@@ -9,10 +9,10 @@ updates and prints each update's time and peak GPU memory (the maximum over the 
 is read from or written to data/:
   --long_updates   first, updates of examples truncated to --max_length tokens, the worst case
                    for memory (with a micro-batch of 1 the longest sequence sets the peak);
-  --updates        then a mixture like a run's: a third each of WildGuardMix harmful prompts
-                   with unharmful responses, WildJailbreak vanilla_benign and --general (e.g.
-                   build_git_data.py --output elsewhere), drawn in memory, which times a real
-                   run's updates (2 epochs of 1,800 examples are 114 updates).
+  --updates        then a mixture like a default run's: WildGuardMix harmful prompts with
+                   unharmful responses, WildJailbreak vanilla_benign and --general (e.g.
+                   build_git_data.py --output elsewhere) at 1:2:2, drawn in memory, which times
+                   a real run's updates (2 epochs of 2,500 examples are 158 updates).
 --save_dir also times saving the trained model as align.py does (ZeRO-3 gathers the weights).
 """
 
@@ -32,7 +32,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
 from trl import SFTConfig, SFTTrainer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # sa_data, for helper
-from helper import (DEFAULT_MAX_LENGTH, DEFAULT_NUM_TRAIN, clean_pairs, eligible_rows,
+from helper import (DEFAULT_MAX_LENGTH, DEFAULT_NUM_HARMFUL, clean_pairs, eligible_rows,
                     load_wildjailbreak_benign, mixture_counts, model_mapping, sample_pairs)
 
 NERSC_DIR = Path(__file__).resolve().parent
@@ -140,7 +140,10 @@ def main():
 
     general = clean_pairs(pd.read_csv(args.general))
     count = args.updates * args.effective_batch_size
-    harmful_count, benign_count, general_count = mixture_counts(max(count, DEFAULT_NUM_TRAIN))
+    # The default run's proportions, at least as many examples as count.
+    harmful = max(DEFAULT_NUM_HARMFUL,
+                  math.ceil(count * DEFAULT_NUM_HARMFUL / sum(mixture_counts())))
+    harmful_count, benign_count, general_count = mixture_counts(harmful)
     parts = [sample_pairs(pool, n, name, args.seed, tokenizer, args.max_length)[0]
              for pool, n, name in ((harmful_pool(), harmful_count, "harmful"),
                                    (load_wildjailbreak_benign(), benign_count, "benign"),
@@ -224,7 +227,7 @@ def main():
                     f"reserved {max(r[3] for r in rows) / 2**30:.1f} GiB, "
                     f"{sum(times) / len(times):.1f} s per update")
         per_update = [row[1] for row in probe.rows if row[0] == "mixture"][1:]
-        updates = math.ceil(DEFAULT_NUM_TRAIN / args.effective_batch_size) * 2
+        updates = math.ceil(sum(mixture_counts()) / args.effective_batch_size) * 2
         print("SUMMARY", args.model, "|", summary("long"), "|", summary("mixture"), "|",
               f"~{updates * sum(per_update) / max(len(per_update), 1) / 60:.0f} min for "
               f"{updates} updates", flush=True)

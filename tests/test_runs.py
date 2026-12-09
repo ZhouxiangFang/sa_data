@@ -1,5 +1,6 @@
 """Training and diversity draw the same examples; correlations pair each run with its sample."""
 
+import argparse
 import contextlib
 import io
 import json
@@ -112,23 +113,24 @@ class PoolTests(unittest.TestCase):
                         self.df, "random", 4, seed, FakeTokenizer(), flt, samples_dir=samples)
                     self.assertEqual(path,
                                      samples / "stage1" / f"seed{seed}" / folder / "random_4.jsonl")
+                    # 4 harmful at the default 1:2:2: 4 + 8 benign + 8 general.
                     mixture, info = helper.training_examples(
-                        "random", seed, FakeTokenizer(), 12, flt, samples_dir=samples,
+                        "random", seed, FakeTokenizer(), 4, flt, samples_dir=samples,
                         train_df=self.df.iloc[::-1], benign_pool=benign, general_pool=general)
                     self.assertEqual(info["files"]["harmful"], path)
                     self.assertEqual(info["files"], helper.run_files(
-                        "random", seed, 12, flt, samples_dir=samples))
+                        "random", seed, 4, flt, samples_dir=samples))
                     harmful = mixture[mixture["prompt"].str.endswith("please")]
                     self.assertEqual(sorted(harmful["prompt"]), sorted(drawn["prompt"]))
-                    self.assertEqual(len(mixture), 12)
+                    self.assertEqual(len(mixture), 20)
                     # Without files, the same seed draws the same examples.
                     fresh, _ = helper.training_examples(
-                        "random", seed, FakeTokenizer(), 12, flt, samples_dir=None,
+                        "random", seed, FakeTokenizer(), 4, flt, samples_dir=None,
                         train_df=self.df, benign_pool=benign, general_pool=general)
                     self.assertTrue(fresh.equals(mixture))
             common = samples / "common" / "seed86"
-            self.assertTrue((common / "general" / "git_data_20k_4.jsonl").exists())
-            self.assertTrue((common / "wildjailbreak" / "vanilla_benign_4.jsonl").exists())
+            self.assertTrue((common / "general" / "git_data_20k_8.jsonl").exists())
+            self.assertTrue((common / "wildjailbreak" / "vanilla_benign_8.jsonl").exists())
             stage1 = samples / "stage1"
             first = helper.read_sample(stage1 / "seed43" / "wildguardmix" / "random_4.jsonl")
             second = helper.read_sample(stage1 / "seed86" / "wildguardmix" / "random_4.jsonl")
@@ -188,8 +190,16 @@ class PoolTests(unittest.TestCase):
     def test_names(self):
         self.assertEqual(helper.checkpoint_name("FocusV857/llama3.1_git20k", 1800, "toxic", 43),
                          "llama3.1_git20k_1800_wildguardmix_toxic_seed43")
-        self.assertEqual(helper.mixture_counts(1800), (600, 600, 600))
-        self.assertEqual(helper.mixture_counts(1500), (500, 500, 500))
+        # The size of a run is its harmful count; benign and general follow the mixture.
+        self.assertEqual(helper.mixture_counts(), (500, 1000, 1000))
+        self.assertEqual(helper.mixture_counts(600, (1, 1, 1)), (600, 600, 600))
+        self.assertEqual(helper.parse_mixture("1:2:2"), (1, 2, 2))
+        with self.assertRaises(argparse.ArgumentTypeError):
+            helper.parse_mixture("1:0:2")
+        # Setting names, relative to 600 at 1:1:1 so earlier folders keep theirs.
+        self.assertEqual(helper.setting_suffix(), "_500_mix1-2-2")
+        self.assertEqual(helper.setting_suffix(500, (1, 1, 1)), "_500")
+        self.assertEqual(helper.setting_suffix(600, (1, 1, 1)), "")
         self.assertEqual(cd.diversity_csv("D", "bge-m3", 86),
                          Path("D/diversity/bge-m3/seed86.csv"))
         self.assertEqual(cd.diversity_csv("D", "bge-m3"), Path("D/diversity/bge-m3/mean.csv"))
@@ -202,7 +212,7 @@ class CorrelationTests(unittest.TestCase):
             for seed, offset in ((43, 0.0), (86, 0.5)):
                 rows.append({"abbr": abbr, "seed": seed, **dict.fromkeys(cd.METRICS, 0.0),
                              "lexical_hdd↑": base + offset,
-                             "structural_self_bleu_4↓": base + offset})
+                             "syntactic_self_bleu_4↓": base + offset})
         return pd.DataFrame(rows)
 
     def test_runs_pair_with_their_own_seed_and_the_average_needs_every_model(self):
@@ -234,12 +244,12 @@ class CorrelationTests(unittest.TestCase):
         # Higher HD-D (more diverse), less harmful: negative. Higher POS Self-BLEU (less
         # diverse), less harmful: positive, as the metric is negated.
         self.assertAlmostEqual(coefficient["m1", "lexical_hdd↑", "spearman"], -1.0)
-        self.assertAlmostEqual(coefficient["m1", "structural_self_bleu_4↓", "spearman"], 1.0)
+        self.assertAlmostEqual(coefficient["m1", "syntactic_self_bleu_4↓", "spearman"], 1.0)
         self.assertTrue(np.isnan(coefficient["m1", "semantic_vendi↑", "pearson"]))  # constant
         seeds = pd.DataFrame(corr.correlation_rows(by_seed[by_seed["seed"] == 86], "86"))
         self.assertEqual(seeds.query("model == 'Average'")["n_groups"].iloc[0], 2)
         # Metrics a CSV lacks (scored before they existed) are left out.
-        mixed = [metric for metric in cd.METRICS if metric.startswith("mixed_")]
+        mixed = [metric for metric in cd.METRICS if metric.startswith("syntactic_mixed_")]
         _, points = corr.pair(runs, self.diversity().drop(columns=mixed))
         self.assertEqual(pd.DataFrame(corr.correlation_rows(points, "mean"))["metric"].unique()
                          .tolist(), [metric for metric in cd.METRICS if metric not in mixed])

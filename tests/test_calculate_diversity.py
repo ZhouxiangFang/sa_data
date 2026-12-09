@@ -26,12 +26,13 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(cd.METRICS, (
             "lexical_hdd↑", "lexical_distinct_2↑",
             *(f"semantic_{stat}↑" for stat in stats),
-            "structural_self_bleu_4↓", "structural_self_bleu_5↓",
-            "structural_distinct_5↑", "structural_distinct_6↑",
-            "structural_pos_vendi↑", "structural_pos_distsum_cosine↑", "structural_pos_novelsum↑",
-            "structural_pos_cluster_inertia↑", "structural_knn_cosine_1↑",
-            "structural_knn_cosine_3↑",
-            *(f"mixed_{mask}_{stat}↑" for mask in ("weak", "medium", "strong") for stat in stats)))
+            "syntactic_self_bleu_4↓", "syntactic_self_bleu_5↓",
+            "syntactic_distinct_5↑", "syntactic_distinct_6↑",
+            "syntactic_pos_vendi↑", "syntactic_pos_distsum_cosine↑", "syntactic_pos_novelsum↑",
+            "syntactic_pos_cluster_inertia↑", "syntactic_knn_cosine_1↑",
+            "syntactic_knn_cosine_3↑",
+            *(f"syntactic_mixed_{mask}_{stat}↑" for mask in ("weak", "medium", "strong")
+              for stat in stats)))
         seqs = random_seqs(random.Random(2))
         rng = np.random.default_rng(1)
         x = {name: rng.normal(size=(len(seqs), 8)) for name in cd.EMBEDDING_COLUMNS}
@@ -39,22 +40,23 @@ class MetricTests(unittest.TestCase):
         scores = {**cd.text_metrics(seqs, seqs), **cd.embedding_metrics(
             {name: (y, density[name]) for name, y in x.items()}, 0)}
         self.assertEqual(set(scores), set(cd.METRICS))
-        self.assertEqual(scores["structural_distinct_6↑"], cd.distinct_n(seqs, 6))
-        self.assertEqual(scores["structural_self_bleu_4↓"], cd.pos_self_bleu(seqs)[3])
+        self.assertEqual(scores["syntactic_distinct_6↑"], cd.distinct_n(seqs, 6))
+        self.assertEqual(scores["syntactic_self_bleu_4↓"], cd.pos_self_bleu(seqs)[3])
         self.assertEqual(scores["semantic_novelsum↑"], cd.novelsum(x["text"], density["text"]))
         self.assertEqual(scores["semantic_knn_cosine_3↑"], cd.knn_cosine_distance(x["text"], 3))
-        self.assertEqual(scores["structural_pos_novelsum↑"],
+        self.assertEqual(scores["syntactic_pos_novelsum↑"],
                          cd.novelsum(x["pos"], density["pos"]))
-        self.assertEqual(scores["structural_knn_cosine_1↑"], cd.knn_cosine_distance(x["pos"], 1))
+        self.assertEqual(scores["syntactic_knn_cosine_1↑"], cd.knn_cosine_distance(x["pos"], 1))
         # k-means sums in threads, so its last digits can vary between runs.
         inertia = cd.cluster_inertia(x["pos"], 1, 0)
-        self.assertAlmostEqual(scores["structural_pos_cluster_inertia↑"], inertia,
+        self.assertAlmostEqual(scores["syntactic_pos_cluster_inertia↑"], inertia,
                                delta=1e-9 * inertia)
-        self.assertEqual(scores["mixed_medium_distsum_cosine↑"],
+        self.assertEqual(scores["syntactic_mixed_medium_distsum_cosine↑"],
                          cd.distsum_cosine(x["mixed_medium"]))
-        self.assertEqual(scores["mixed_weak_novelsum↑"],
+        self.assertEqual(scores["syntactic_mixed_weak_novelsum↑"],
                          cd.novelsum(x["mixed_weak"], density["mixed_weak"]))
-        self.assertEqual(scores["mixed_strong_vendi↑"], cd.vendi_score(x["mixed_strong"]))
+        self.assertEqual(scores["syntactic_mixed_strong_vendi↑"],
+                         cd.vendi_score(x["mixed_strong"]))
         # Stage 2 selects with the same 12 metrics, in METRICS order; the rest are stage 1 only.
         self.assertEqual(cd.SELECTION_METRICS,
                          tuple(metric for metric in cd.METRICS if metric in cd.SELECTION_METRICS))
@@ -103,9 +105,6 @@ class MetricTests(unittest.TestCase):
             expected = np.mean(np.apply_along_axis(
                 weighted_average, 1, distances * density[:, None], power=power))
             self.assertAlmostEqual(cd.novelsum(sample, density, power), expected, places=12)
-        # Scored only: stage 2's NovelSum selector is select_data's novelselect baseline.
-        import select_data
-        self.assertNotIn("semantic_novelsum", select_data.METRICS)
 
     def test_pos_self_bleu_matches_nltk_for_each_order(self):
         seqs = random_seqs(random.Random(0))

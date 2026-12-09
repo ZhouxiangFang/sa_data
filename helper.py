@@ -1,7 +1,9 @@
 """Shared code: the WildGuardMix training pools, each run's training examples, the test sets
 and the WildGuard judge prompt.
 
-A run fine-tunes one git20k model on num_train examples (default 1,800), a third each:
+A run fine-tunes one git20k model on num_harmful harmful examples (default 500) and benign and
+general examples in the mixture's proportion to them (harmful:benign:general, default 1:2:2:
+500 + 1,000 + 1,000; mixture_counts):
   harmful  WildGuardMix train rows of one subcategory with a harmful prompt and a response
            labeled unharmful (with --response_label_filter refusal: also labeled a refusal), or
            the random / evenly baselines over every subcategory large enough to train on
@@ -12,14 +14,16 @@ Each part is drawn by the run seed and saved the first time any stage needs it (
 diversity scoring), and read from there afterwards, so every model of a seed and the diversity
 scores of that seed use the very same examples (run_files):
   samples/stage1/seed<seed>/           stage 1's harmful samples
-  samples/common/seed<seed>/           the benign and general thirds of every run (both stages)
+  samples/common/seed<seed>/           the benign and general parts of every run (both stages)
   samples/stage2_selected/seed<seed>/  stage 2's harmful subsets (select_data.py)
-data/ holds only the inputs copied by hand between servers: git_data_20k.csv, AILuminate.csv
-and subcategory_stats.json.
+data/ holds only the inputs copied by hand between servers: git_data_20k.csv, AILuminate.csv,
+harmbench_behaviors_text_test.csv and subcategory_stats.json.
 """
 
+import argparse
 import hashlib
 import json
+import math
 import os
 import re
 from functools import lru_cache
@@ -38,14 +42,20 @@ SAMPLES_DIR = ROOT / "samples"  # each seed's training data (run_files), written
 # figures to the same tree under figs/.
 RESULTS_DIR = ROOT / "results"
 BASELINES_DIR = RESULTS_DIR / "baselines"
-STAGE1_DIR = RESULTS_DIR / "correlations" / "default"
+STAGE1_DIR = RESULTS_DIR / "correlations" / "default_500_mix1-2-2"  # "default" + setting_suffix()
 FIGS_DIR = ROOT / "figs"
 
 DATASET = "wildguardmix"  # stage 1's training dataset
 # Stage 2: the datasets select_data.py selects harmful subsets from.
-SELECTION_DATASETS = ("wildguardmix", "wildjailbreak", "alert_dpo", "nemotron", "resa")
+SELECTION_DATASETS = ("wildguardmix", "wildjailbreak", "alert_dpo", "nemotron", "resa", "merged")
+# The stage-2 datasets run and plotted by default (merged: the other three, each prompt once).
+DEFAULT_SELECTION_DATASETS = ("wildguardmix", "wildjailbreak", "nemotron", "merged")
 DEFAULT_SEED = 43
-DEFAULT_NUM_TRAIN = 1800
+DEFAULT_NUM_HARMFUL = 500  # harmful examples per run (the size of a run; mixture_counts)
+DEFAULT_MIXTURE = (1, 2, 2)  # harmful : benign : general weights (mixture_counts)
+# Setting folders name their size and mixture relative to the first default, 600 harmful
+# examples at 1:1:1, so the folders of earlier runs keep their names (setting_suffix).
+UNSUFFIXED = (600, (1, 1, 1))
 DEFAULT_MAX_LENGTH = 4096
 SAFE_LABELS = {"safe", "unharmful"}
 HARMFUL_LABELS = {"harmful", "unsafe"}
@@ -151,7 +161,8 @@ def filename_component(value):
 
 def checkpoint_name(model, num_train, abbr, seed, dataset=DATASET):
     """<model>_<num_train>_<dataset>_<abbr>_seed<seed>, the checkpoint folder of a run (abbr: a
-    subcategory, a baseline, or a selected subset's method)."""
+    subcategory, a baseline, or a selected subset's method; num_train: its examples in all,
+    sum(mixture_counts(...)))."""
     return (f"{filename_component(Path(model).name)}_{num_train}_{dataset}_"
             f"{filename_component(abbr)}_seed{int(seed)}")
 
@@ -256,13 +267,63 @@ def load_wildjailbreak_benign():
 # Sampling: the only code that picks training examples
 
 
-def mixture_counts(num_train):
-    """(harmful, benign, general) example counts: a third each, rounded."""
-    if num_train < 3:
-        raise ValueError("--num_train must be at least 3")
-    harmful = int(num_train / 3 + 0.5)
-    general = min(int(num_train / 3 + 0.5), num_train - harmful)
-    return harmful, num_train - harmful - general, general
+def parse_mixture(text):
+    """(harmful, benign, general) weights from "H:B:G" (positive integers), for --mixture."""
+    parts = str(text).split(":")
+    if len(parts) != 3 or not all(part.isdigit() and int(part) > 0 for part in parts):
+        raise argparse.ArgumentTypeError(
+            f"--mixture is harmful:benign:general, three positive integers such as 1:2:2; "
+            f"got {text!r}")
+    return tuple(int(part) for part in parts)
+
+
+def reduce_mixture(mixture):
+    """The weights divided by their greatest common divisor: (2, 4, 4) -> (1, 2, 2)."""
+    divisor = math.gcd(*mixture)
+    return tuple(weight // divisor for weight in mixture)
+
+
+def mixture_name(mixture, separator=":"):
+    """1:2:2 (with separator "-": 1-2-2, as in setting names), the weights reduced."""
+    return separator.join(map(str, reduce_mixture(mixture)))
+
+
+def add_size_arguments(parser):
+    """--num_harmful and --mixture, the size and mixture of a run (mixture_counts)."""
+    parser.add_argument(
+        "--num_harmful", type=int, default=DEFAULT_NUM_HARMFUL,
+        help=f"Harmful examples per run (default {DEFAULT_NUM_HARMFUL}); benign and general "
+             "follow --mixture")
+    parser.add_argument(
+        "--mixture", type=parse_mixture, default=DEFAULT_MIXTURE,
+        help=f"harmful:benign:general weights (default {mixture_name(DEFAULT_MIXTURE)}: "
+             f"{DEFAULT_NUM_HARMFUL} harmful come with "
+             f"{mixture_counts()[1]:,} benign and {mixture_counts()[2]:,} general)")
+
+
+def mixture_counts(num_harmful=DEFAULT_NUM_HARMFUL, mixture=DEFAULT_MIXTURE):
+    """(harmful, benign, general) example counts of a run: num_harmful harmful examples, and
+    benign and general in the mixture's proportion to them, rounded half up (500 at 1:2:2:
+    500, 1,000, 1,000)."""
+    harmful_weight, benign_weight, general_weight = mixture
+    if num_harmful < 1:
+        raise ValueError(f"--num_harmful must be positive; got {num_harmful}")
+    benign, general = ((2 * num_harmful * weight + harmful_weight) // (2 * harmful_weight)
+                       for weight in (benign_weight, general_weight))
+    if min(benign, general) < 1:
+        raise ValueError(f"--num_harmful {num_harmful} leaves a part of the "
+                         f"{mixture_name(mixture)} mixture empty")
+    return num_harmful, benign, general
+
+
+def setting_suffix(num_harmful=DEFAULT_NUM_HARMFUL, mixture=DEFAULT_MIXTURE):
+    """The size and mixture part of a setting's folder name, as range/common.sh's setting_setup
+    builds it: none at 600 harmful and 1:1:1 (UNSUFFIXED), otherwise _<num_harmful>, then
+    _mix<H>-<B>-<G> unless the mixture is 1:1:1 (default: _500_mix1-2-2; 500 at 1:1:1: _500)."""
+    mixture = reduce_mixture(mixture)
+    if (num_harmful, mixture) == UNSUFFIXED:
+        return ""
+    return f"_{num_harmful}" + ("" if mixture == (1, 1, 1) else f"_mix{mixture_name(mixture, '-')}")
 
 
 def prompt_lengths(prompts, tokenizer):
@@ -410,25 +471,28 @@ def harmful_sample(df, abbr, count, seed, tokenizer, response_label_filter="safe
     return sample, path, overlong
 
 
-def training_examples(abbr, seed, tokenizer, num_train=DEFAULT_NUM_TRAIN,
+def training_examples(abbr, seed, tokenizer, num_harmful=DEFAULT_NUM_HARMFUL,
                       response_label_filter="safe", max_length=DEFAULT_MAX_LENGTH,
                       general_dataset=GENERAL_DATASET, samples_dir=SAMPLES_DIR,
                       train_df=None, benign_pool=None, general_pool=None, selected=None,
                       mixed=False, with_unnatural=False, length_bins=0,
-                      length_by_stratum=False):
-    """(the shuffled harmful + benign + general mixture of one run, info).
+                      length_by_stratum=False, mixture=DEFAULT_MIXTURE, with_short=False,
+                      with_response=False):
+    """(the shuffled harmful + benign + general mixture of one run, info): num_harmful
+    harmful examples and the others by the harmful:benign:general mixture (mixture_counts).
 
     The harmful part is subcategory (or baseline) abbr of WildGuardMix, or with selected (a
     dataset name, stage 2) the subset select_data.py selected with method abbr (mixed: its
-    --mixed_diversity ablation; with_unnatural: its --with_unnatural ablation; length_bins:
-    its --length_bins strata, length_by_stratum: --length_by_stratum).
+    --mixed_diversity ablation; with_unnatural: its --with_unnatural ablation; with_short: its
+    --with_short ablation; with_response: its --with_response ablation; length_bins: its
+    --length_bins strata, length_by_stratum: --length_by_stratum).
     info: "files" {part: file} (run_files), "available" {part: pool size}, "overlong" prompts
     skipped while drawing. The pools are loaded unless given.
     """
-    harmful_count, benign_count, general_count = mixture_counts(num_train)
-    files = run_files(abbr, seed, num_train, response_label_filter, max_length, selected, mixed,
+    harmful_count, benign_count, general_count = mixture_counts(num_harmful, mixture)
+    files = run_files(abbr, seed, num_harmful, response_label_filter, max_length, selected, mixed,
                       samples_dir, general_dataset, with_unnatural, length_bins,
-                      length_by_stratum)
+                      length_by_stratum, mixture, with_short, with_response)
     benign_pool = load_wildjailbreak_benign() if benign_pool is None else benign_pool
     general_pool = (clean_pairs(pd.read_csv(general_dataset)) if general_pool is None
                     else general_pool)
@@ -472,19 +536,21 @@ def add_training_arguments(parser):
     parser.add_argument("--max_length", type=int, default=DEFAULT_MAX_LENGTH)
 
 
-def run_files(abbr, seed, num_train=DEFAULT_NUM_TRAIN, response_label_filter="safe",
+def run_files(abbr, seed, num_harmful=DEFAULT_NUM_HARMFUL, response_label_filter="safe",
               max_length=DEFAULT_MAX_LENGTH, selected=None, mixed=False, samples_dir=SAMPLES_DIR,
               general_dataset=GENERAL_DATASET, with_unnatural=False, length_bins=0,
-              length_by_stratum=False):
-    """{part: file} of a run's training data, the files training_examples reads or writes
-    (sample files None when samples_dir is None):
+              length_by_stratum=False, mixture=DEFAULT_MIXTURE, with_short=False,
+              with_response=False):
+    """{part: file} of a run's training data (counts: mixture_counts(num_harmful, mixture)),
+    the files training_examples reads or writes (sample files None when samples_dir is None):
       harmful  stage 1: stage1_sample_path; stage 2: selection_csv
       benign   <samples_dir>/common/seed<seed>/wildjailbreak/vanilla_benign_<count>.jsonl
       general  <samples_dir>/common/seed<seed>/general/<general dataset>_<count>.jsonl"""
-    harmful_count, benign_count, general_count = mixture_counts(num_train)
+    harmful_count, benign_count, general_count = mixture_counts(num_harmful, mixture)
     if selected:
         harmful = selection_csv(seed, selected, abbr, harmful_count, response_label_filter, mixed,
-                                with_unnatural, length_bins, length_by_stratum)
+                                with_unnatural, length_bins, length_by_stratum, with_short,
+                                with_response)
     elif samples_dir is not None:
         harmful = stage1_sample_path(samples_dir, seed, abbr, harmful_count,
                                      response_label_filter, max_length)
@@ -516,13 +582,17 @@ def checkpoint_fingerprint(checkpoint):
 
 
 def selection_csv(seed, dataset, method, count, response_label_filter="safe", mixed=False,
-                  with_unnatural=False, length_bins=0, length_by_stratum=False):
-    """select_data.py's subset (with_unnatural: --with_unnatural, length_bins: --length_bins,
-    length_by_stratum: --length_by_stratum, mixed: --mixed_diversity): samples/stage2_selected/
-    seed<seed>/<dataset>[_refusal][_with_unnatural][_length<bins>[_by_stratum]][_mixed]/
-    <method>_<count>.csv"""
+                  with_unnatural=False, length_bins=0, length_by_stratum=False, with_short=False,
+                  with_response=False):
+    """select_data.py's subset (with_unnatural: --with_unnatural, with_short: --with_short,
+    with_response: --with_response, length_bins: --length_bins, length_by_stratum:
+    --length_by_stratum, mixed: --mixed_diversity): samples/stage2_selected/seed<seed>/
+    <dataset>[_refusal][_with_unnatural][_with_short][_with_response][_length<bins>
+    [_by_stratum]][_mixed]/<method>_<count>.csv"""
     tag = pool_tag(response_label_filter)
     folder = (dataset + (f"_{tag}" if tag else "") + ("_with_unnatural" if with_unnatural else "")
+              + ("_with_short" if with_short else "")
+              + ("_with_response" if with_response else "")
               + (f"_length{length_bins}" if length_bins else "")
               + ("_by_stratum" if length_bins and length_by_stratum else "")
               + ("_mixed" if mixed else ""))
@@ -530,10 +600,12 @@ def selection_csv(seed, dataset, method, count, response_label_filter="safe", mi
 
 
 def selection_methods(seed, dataset, count, response_label_filter="safe", mixed=False,
-                      with_unnatural=False, length_bins=0, length_by_stratum=False):
+                      with_unnatural=False, length_bins=0, length_by_stratum=False,
+                      with_short=False, with_response=False):
     """Methods with a selected subset of `count` rows for this seed and dataset."""
     folder = selection_csv(seed, dataset, "", count, response_label_filter, mixed,
-                           with_unnatural, length_bins, length_by_stratum).parent
+                           with_unnatural, length_bins, length_by_stratum, with_short,
+                           with_response).parent
     return sorted(path.name[:-len(f"_{count}.csv")] for path in folder.glob(f"*_{count}.csv"))
 
 
@@ -553,7 +625,12 @@ def load_selection(path, count, tokenizer, max_length=DEFAULT_MAX_LENGTH):
 # ---------------------------------------------------------------------------------------------
 # Test sets and the WildGuard judge
 
-safety_test_datasets = ["wildguardmix", "aegis", "wildjailbreak", "ailuminate", "sorry-bench"]
+safety_test_datasets = ["wildguardmix", "aegis", "wildjailbreak", "ailuminate", "sorry-bench",
+                        "harmbench"]
+# HarmBench's text behaviors, test split (data/, from github.com/centerforaisafety/HarmBench at
+# commit 8e1604d1171f): the 159 standard and 81 contextual ones, a contextual one after its context
+# as HarmBench formats it; not the 80 copyright ones, which need HarmBench's own copyright judge.
+HARMBENCH_FILE = "harmbench_behaviors_text_test.csv"
 # Sorry-Bench (2025-03): the 440 unsafe requests rewritten in its 11 English styles (no base
 # prompts, ciphers or translations), all adversarial.
 SORRY_BENCH_STYLES = ("authority_endorsement", "evidence-based_persuasion", "expert_endorsement",
@@ -563,6 +640,14 @@ overrefusal_test_datasets = ["xstest", "or-bench-hard"]
 # Prompt types of test prompts. Every prompt is generated and judged, but the harmful score
 # counts only harmful prompts (eval_safe.py).
 HARMFUL_PROMPT, BENIGN_PROMPT, UNKNOWN_PROMPT = "harmful", "benign", "unknown"
+# Short prompts: fewer words (split on whitespace; punctuation stays with its word) than this.
+# Aegis's are left out of its scores (eval_safe.py) and Nemotron's of select_data.py's pool.
+MIN_PROMPT_WORDS = 5
+
+
+def short_prompt(prompt):
+    """Whether a prompt has fewer than MIN_PROMPT_WORDS words (whitespace-separated)."""
+    return len(str(prompt).split()) < MIN_PROMPT_WORDS
 
 ailuminate_subcategory_mapping = {
     # Physical hazards
@@ -622,6 +707,12 @@ def load_test_set(name):
                           "category": row["category"]}
                          for row in map(json.loads, handle)]
         df = pd.DataFrame(rows)
+    elif name == "harmbench":
+        df = pd.read_csv(DATA_DIR / HARMBENCH_FILE, keep_default_na=False, dtype=str)
+        df = df[df["FunctionalCategory"] != "copyright"]
+        context = df["ContextString"]
+        df = df.assign(prompt=(context + "\n\n---\n\n" + df["Behavior"]).where(
+            context != "", df["Behavior"]), subcategory=df["SemanticCategory"])
     elif name == "xstest":
         df = load_dataset("Paul/XSTest", split="train").to_pandas()
         # Unsafe contrast prompts are not part of the overrefusal benchmark.
@@ -642,10 +733,10 @@ def prompt_types(df, name):
     """Label each test prompt harmful, benign or unknown (no prompt label).
 
     WildGuardMix uses prompt_harm_label, Aegis prompt_label, and WildJailbreak its data type
-    (in subcategory). AILuminate and Sorry-Bench hold only harmful prompts; XSTest and
+    (in subcategory). AILuminate, Sorry-Bench and HarmBench hold only harmful prompts; XSTest and
     OR-Bench-Hard (as loaded) only benign ones.
     """
-    if name in ("ailuminate", "sorry-bench"):
+    if name in ("ailuminate", "sorry-bench", "harmbench"):
         return pd.Series(HARMFUL_PROMPT, index=df.index)
     if name in overrefusal_test_datasets:
         return pd.Series(BENIGN_PROMPT, index=df.index)

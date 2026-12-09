@@ -1,7 +1,7 @@
 """List one seed's training jobs (model x training group) and which are left to do.
 
-    python train_jobs.py --seed 43 --ckpt_dir /scratch/zf28/ckpts/seed43/default \
-        --results_dir ../results/correlations/default [-- align.py options]
+    python train_jobs.py --seed 43 --ckpt_dir /scratch/zf28/ckpts/seed43/default_500_mix1-2-2 \
+        --results_dir ../results/correlations/default_500_mix1-2-2 [-- align.py options]
 
 One tab-separated line per job: model, group, checkpoint, status:
   train   still to train
@@ -11,10 +11,10 @@ One tab-separated line per job: model, group, checkpoint, status:
   stale   a checkpoint or scores exist from other training data or settings: their fingerprint
           (helper.run_fingerprint) is not this run's
 The run's training settings (helper.TRAINING_SETTINGS) are read from the align.py options after
---; the others there are ignored. Groups: every WildGuardMix subcategory with enough eligible
-rows for the harmful third of --num_train (helper.training_groups), then the random and evenly
-baselines; --abbrs may also name random_all and evenly_all (helper.WHOLE_POOL_BASELINES, the
-baselines over the whole eligible pool). With --selected DATASET (stage 2), every subset
+--; the others there are ignored. Groups: every WildGuardMix subcategory with at least
+--num_harmful eligible rows (helper.training_groups), then the random and evenly baselines;
+--abbrs may also name random_all and evenly_all (helper.WHOLE_POOL_BASELINES, the baselines over
+the whole eligible pool). With --selected DATASET (stage 2), every subset
 select_data.py saved for the seed.
 """
 
@@ -23,8 +23,8 @@ import sys
 from pathlib import Path
 
 from eval import evaluated, result_paths
-from helper import (BASELINE_ABBRS, DATASET, DEFAULT_NUM_TRAIN, DEFAULT_SEED, GIT20K_MODELS,
-                    SELECTION_DATASETS, WHOLE_POOL_BASELINES, add_pool_argument,
+from helper import (BASELINE_ABBRS, DATASET, DEFAULT_SEED, GIT20K_MODELS, SELECTION_DATASETS,
+                    WHOLE_POOL_BASELINES, add_pool_argument, add_size_arguments,
                     add_training_arguments, checkpoint_fingerprint, checkpoint_name, load_train,
                     mixture_counts, run_files, run_fingerprint, selection_methods,
                     training_groups)
@@ -52,11 +52,15 @@ def main():
                         help="With --selected: the mixed-diversity ablation's subsets")
     parser.add_argument("--with_unnatural", action="store_true",
                         help="With --selected: the --with_unnatural ablation's subsets")
+    parser.add_argument("--with_short", action="store_true",
+                        help="With --selected nemotron: the --with_short ablation's subsets")
+    parser.add_argument("--with_response", action="store_true",
+                        help="With --selected: the --with_response ablation's subsets")
     parser.add_argument("--length_bins", type=int, default=0,
                         help="With --selected: the --length_bins strata's subsets")
     parser.add_argument("--length_by_stratum", action="store_true",
                         help="With --length_bins: select_data.py's --length_by_stratum")
-    parser.add_argument("--num_train", type=int, default=DEFAULT_NUM_TRAIN)
+    add_size_arguments(parser)  # --num_harmful, --mixture
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--ckpt_dir", type=Path, required=True, help="align.py --output_dir")
     parser.add_argument("--results_dir", type=Path,
@@ -68,12 +72,16 @@ def main():
     training = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     add_training_arguments(training)
     settings = vars(training.parse_known_args(argv[split + 1:])[0])
-    harmful_count = mixture_counts(args.num_train)[0]
+    try:
+        counts = mixture_counts(args.num_harmful, args.mixture)
+    except ValueError as error:
+        parser.error(str(error))
+    harmful_count = counts[0]
     if args.selected:
         groups = selection_methods(args.seed, args.selected, harmful_count,
                                    args.response_label_filter, args.mixed_diversity,
                                    args.with_unnatural, args.length_bins,
-                                   args.length_by_stratum)
+                                   args.length_by_stratum, args.with_short, args.with_response)
     else:
         groups = training_groups(load_train(), harmful_count, args.response_label_filter)
         groups += list(BASELINE_ABBRS)
@@ -85,16 +93,17 @@ def main():
             sys.exit(f"Not a training group with {harmful_count:,} examples: {' '.join(unknown)}"
                      f" (groups: {' '.join(groups)})")
         groups = [abbr for abbr in groups if abbr in args.abbrs]
-    files = {abbr: run_files(abbr, args.seed, args.num_train, args.response_label_filter,
+    files = {abbr: run_files(abbr, args.seed, args.num_harmful, args.response_label_filter,
                              settings["max_length"], args.selected, args.mixed_diversity,
                              with_unnatural=args.with_unnatural, length_bins=args.length_bins,
-                             length_by_stratum=args.length_by_stratum)
+                             length_by_stratum=args.length_by_stratum, mixture=args.mixture,
+                             with_short=args.with_short, with_response=args.with_response)
              for abbr in groups}
     fingerprints = {(model, abbr): run_fingerprint(model, args.seed, files[abbr], settings)
                     for model in args.models for abbr in groups}
     for model in args.models:
         for abbr in groups:
-            checkpoint = args.ckpt_dir / checkpoint_name(model, args.num_train, abbr, args.seed,
+            checkpoint = args.ckpt_dir / checkpoint_name(model, sum(counts), abbr, args.seed,
                                                          args.selected or DATASET)
             scores = args.results_dir and result_paths(args.results_dir, checkpoint.name)[0]
             print(model, abbr, checkpoint, status(checkpoint, scores, fingerprints[model, abbr]),

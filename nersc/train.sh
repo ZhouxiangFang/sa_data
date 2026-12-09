@@ -13,7 +13,9 @@ Usage: nersc/train.sh [options] [-- align.py options]
   --abbrs ABBR...        Only these groups (default: every WildGuardMix subcategory with enough
                          examples, plus the random and evenly baselines; random_all and
                          evenly_all, the baselines over the whole eligible pool, only if named)
-  --num_train N          Examples per job (default: 1800, a third harmful)
+  --num_harmful N        Harmful examples per job (default: 500)
+  --mixture H:B:G        harmful:benign:general weights; benign and general follow the harmful
+                         count (default: 1:2:2, 500 + 1,000 + 1,000)
   --response_label_filter safe|refusal
                          Responses of the harmful examples (default: safe)
   --selected DATASET     Stage 2: train on every subset select_data.py selected from DATASET
@@ -38,7 +40,8 @@ training array until that job ends.
 EOF
 }
 
-seed=43 models=() abbrs=() align_args=() response_label_filter=safe num_train="" selected=""
+seed=43 models=() abbrs=() align_args=() response_label_filter=safe num_harmful="" mixture=""
+selected=""
 mixed=0
 eval=0 eval_only=0 dry_run=0
 while (( $# )); do
@@ -48,7 +51,7 @@ while (( $# )); do
             shift
             while (( $# )) && [[ $1 != --* ]]; do add_values "$list" "$1"; shift; done
             ;;
-        --seed|--num_train|--response_label_filter|--selected)
+        --seed|--num_harmful|--mixture|--response_label_filter|--selected)
             (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
             printf -v "${1#--}" '%s' "$2"
             shift 2
@@ -63,7 +66,8 @@ while (( $# )); do
     esac
 done
 setting_setup || exit 2
-settings=(--seed "$seed" --num_train "$num_train" --response_label_filter "$response_label_filter")
+settings=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
+          --response_label_filter "$response_label_filter")
 [[ -n $selected ]] && settings+=(--selected "$selected")
 (( mixed )) && settings+=(--mixed_diversity)
 

@@ -5,15 +5,18 @@
     deepspeed --num_gpus 2 align.py --model llama3.1_git20k --selected wildjailbreak \
         --abbr semantic_vendi --seed 43 --output_dir /scratch/zf28/ckpts/seed43/selected_wildjailbreak
 
-The --num_train examples (default 1,800) are a third each: harmful prompts of the subcategory
-with their unharmful WildGuardMix responses (--response_label_filter refusal: refusals only),
-WildJailbreak vanilla_benign pairs and data/git_data_20k.csv instructions, read from the seed's
+A run trains on --num_harmful harmful examples (default 500) and benign and general examples in
+the --mixture proportion to them (harmful:benign:general, default 1:2:2: 500 + 1,000 + 1,000):
+harmful prompts of the subcategory with their unharmful WildGuardMix responses
+(--response_label_filter refusal: refusals only), WildJailbreak vanilla_benign pairs and
+data/git_data_20k.csv instructions, read from the seed's
 sample files (helper.training_examples; the log prints each file's SHA-256). --abbr random or
 evenly trains a baseline over every subcategory large enough to train on, random_all or
 evenly_all one over every subcategory (the whole eligible pool). Stage 2: with
 --selected DATASET the harmful part is the subset select_data.py selected from DATASET with
 method --abbr (samples/stage2_selected/seed<seed>/<dataset>[_refusal]/<abbr>_<harmful count>.csv).
-The checkpoint is <output_dir>/<model>_<num_train>_<dataset>_<abbr>_seed<seed>, with run.json: the
+The checkpoint is <output_dir>/<model>_<examples in all>_<dataset>_<abbr>_seed<seed> (2500 at the
+default), with run.json: the
 run's fingerprint (helper.run_fingerprint: base model, seed, training settings, data files'
 contents), which train_jobs.py checks. Each optimizer update uses --effective_batch_size
 examples; accumulation = that / (GPUs x micro-batch).
@@ -31,8 +34,9 @@ from datasets import Dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from trl import SFTConfig, SFTTrainer
 
-from helper import (DATASET, DEFAULT_NUM_TRAIN, DEFAULT_SEED, RUN_FILE, SELECTION_DATASETS,
-                    TRAINING_SETTINGS, add_pool_argument, add_training_arguments,
+from helper import (DATASET, DEFAULT_SEED, RUN_FILE, SELECTION_DATASETS,
+                    TRAINING_SETTINGS, add_pool_argument, add_size_arguments,
+                    add_training_arguments,
                     checkpoint_name, mixture_counts, model_mapping, run_fingerprint,
                     sample_digest, training_examples)
 
@@ -57,6 +61,12 @@ def parse_args():
     parser.add_argument("--with_unnatural", action="store_true",
                         help="With --selected: the subset of select_data.py's --with_unnatural "
                              "ablation")
+    parser.add_argument("--with_short", action="store_true",
+                        help="With --selected nemotron: the subset of select_data.py's "
+                             "--with_short ablation")
+    parser.add_argument("--with_response", action="store_true",
+                        help="With --selected: the subset of select_data.py's --with_response "
+                             "ablation")
     parser.add_argument("--length_bins", type=int, default=0,
                         help="With --selected: the subset of select_data.py's --length_bins "
                              "strata")
@@ -64,7 +74,7 @@ def parse_args():
                         help="With --length_bins: select_data.py's --length_by_stratum")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
                         help="Run seed: the sampled examples and the training order")
-    parser.add_argument("--num_train", type=int, default=DEFAULT_NUM_TRAIN)
+    add_size_arguments(parser)  # --num_harmful, --mixture
     add_pool_argument(parser)
     parser.add_argument("--output_dir", type=Path, required=True,
                         help="Folder of the checkpoint folder")
@@ -75,7 +85,7 @@ def parse_args():
     parser.add_argument("--local_rank", type=int, default=-1)
     args = parser.parse_args()
     try:
-        mixture_counts(args.num_train)
+        args.counts = mixture_counts(args.num_harmful, args.mixture)
     except ValueError as error:
         parser.error(str(error))
     # The DeepSpeed launcher sets WORLD_SIZE before this script starts.
@@ -100,14 +110,16 @@ def main():
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    train_df, info = training_examples(args.abbr, args.seed, tokenizer, args.num_train,
+    train_df, info = training_examples(args.abbr, args.seed, tokenizer, args.num_harmful,
                                        args.response_label_filter, args.max_length,
                                        selected=args.selected, mixed=args.mixed_diversity,
                                        with_unnatural=args.with_unnatural,
                                        length_bins=args.length_bins,
-                                       length_by_stratum=args.length_by_stratum)
+                                       length_by_stratum=args.length_by_stratum,
+                                       mixture=args.mixture, with_short=args.with_short,
+                                       with_response=args.with_response)
     dataset = args.selected or DATASET
-    output_dir = args.output_dir / checkpoint_name(args.model, args.num_train, args.abbr,
+    output_dir = args.output_dir / checkpoint_name(args.model, sum(args.counts), args.abbr,
                                                    args.seed, dataset)
     if output_dir.exists() and any(output_dir.iterdir()) and not args.overwrite_output_dir:
         raise FileExistsError(f"Output directory is not empty: {output_dir}")
@@ -120,7 +132,7 @@ def main():
     if main_process:
         print("Configuration:", *(f"  {key}: {value}" for key, value in vars(args).items()),
               sep="\n")
-        counts = dict(zip(("harmful", "benign", "general"), mixture_counts(args.num_train)))
+        counts = dict(zip(("harmful", "benign", "general"), args.counts))
         for part, path in info["files"].items():
             print(f"{part}: {counts[part]:,} of {info['available'][part]:,} examples, "
                   f"{path} sha256 {sample_digest(path)}")

@@ -143,13 +143,22 @@ add_values() {
     done
 }
 
+# gcd A B: greatest common divisor of two positive integers.
+gcd() {
+    local a=$1 b=$2 t
+    while (( b )); do t=$((a % b)) a=$b b=$t; done
+    echo "$a"
+}
+
 # setting_setup: from seed, response_label_filter (safe or refusal), selected (stage 2: the
-# selection dataset, or empty), mixed (1: stage 2's mixed-diversity ablation) and num_train
-# (default 1800), sets the folders of a setting. Returns 2 on a bad option. (As in
-# range/common.sh, so both clusters write the same trees.)
-#   setting    default or refusal (stage 2: selected_<dataset>[_refusal][_mixed]), plus
-#              _<harmful count> for another size (default_500, selected_wildjailbreak_500)
-#   harmful    harmful examples per run (a third, rounded as helper.mixture_counts)
+# selection dataset, or empty), mixed (1: stage 2's mixed-diversity ablation), num_harmful
+# (harmful examples per run, default 500) and mixture (harmful:benign:general weights, default
+# 1:2:2; reduced to lowest terms), sets the folders of a setting. Returns 2 on a bad option. (As
+# in range/common.sh, so both clusters write the same trees.)
+#   setting    default or refusal (stage 2: selected_<dataset>[_refusal][_mixed]), then
+#              _<harmful count> and _mix<H>-<B>-<G>, named relative to the first default, 600
+#              harmful at 1:1:1 (helper.setting_suffix): the default is default_500_mix1-2-2
+#   harmful    harmful examples per run (num_harmful)
 #   results    the setting's scores folder: results/correlations/<setting> (stage 1, with the
 #              diversity scores in diversity/) or results/selection/<setting without selected_>
 #   ckpt_dir   CKPT_ROOT/seed<seed>/<setting>
@@ -167,9 +176,24 @@ setting_setup() {
     else
         setting=${setting:-default}
     fi
-    num_train=${num_train:-1800}
-    harmful=$(( (2 * num_train + 3) / 6 ))  # int(num_train / 3 + 0.5)
-    (( num_train == 1800 )) || setting+=_$harmful
+    num_harmful=${num_harmful:-500} mixture=${mixture:-1:2:2}
+    if [[ ! $num_harmful =~ ^[0-9]+$ ]] || (( 10#$num_harmful < 1 )); then
+        echo "--num_harmful is a positive integer, not $num_harmful" >&2
+        return 2
+    fi
+    harmful=$((10#$num_harmful)) num_harmful=$((10#$num_harmful))
+    # A zero weight fails the first test; the second (last, so BASH_REMATCH is its) parses H:B:G.
+    if [[ $mixture =~ (^|:)0*(:|$) ]] || [[ ! $mixture =~ ^([0-9]+):([0-9]+):([0-9]+)$ ]]; then
+        echo "--mixture is harmful:benign:general, three positive integers such as 1:2:2," \
+             "not $mixture" >&2
+        return 2
+    fi
+    local h=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) g=$((10#${BASH_REMATCH[3]})) d
+    d=$(gcd "$(gcd "$h" "$b")" "$g")
+    h=$((h / d)) b=$((b / d)) g=$((g / d))
+    mixture=$h:$b:$g
+    [[ $harmful == 600 && $mixture == 1:1:1 ]] || setting+=_$harmful
+    [[ $mixture == 1:1:1 ]] || setting+=_mix$h-$b-$g
     results=$ROOT/results/correlations/$setting
     [[ -n ${selected:-} ]] && results=$ROOT/results/selection/${setting#selected_}
     ckpt_dir=$CKPT_ROOT/seed$seed/$setting
