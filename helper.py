@@ -432,7 +432,9 @@ def _digest(path, mtime_ns, size):
 def read_or_draw(path, pool, count, draw, tokenizer, max_length, source):
     """(examples, overlong prompts skipped) of one sample: read from path if it exists, else
     drawn with draw() and saved there (path None: nothing is saved). A saved sample must hold
-    count pairs of the current pool whose prompts fit max_length with this tokenizer."""
+    count pairs of the current pool. It was drawn with one model's tokenizer, so a prompt may not
+    fit max_length with this one: such pairs are left out here (counted as skipped), not drawn
+    again, so every model shares the rest of the sample."""
     if path is None or not path.exists():
         sample, overlong = draw()
         if path is not None:
@@ -445,10 +447,11 @@ def read_or_draw(path, pool, count, draw, tokenizer, max_length, source):
     if not all(pair in available for pair in zip(sample["prompt"], sample["response"])):
         raise ValueError(f"{path} holds examples that are not in the current {source} pool; "
                          "delete the file to draw the sample again")
-    if max(prompt_lengths(sample["prompt"], tokenizer)) >= max_length:
-        raise ValueError(f"{path} holds a prompt of at least {max_length:,} tokens with this "
-                         "tokenizer, so this model cannot train on the shared sample")
-    return sample[["prompt", "response"]], 0
+    fits = [length < max_length for length in prompt_lengths(sample["prompt"], tokenizer)]
+    if not all(fits):
+        print(f"{path}: left out {fits.count(False):,} prompt(s) of at least {max_length:,} "
+              "tokens with this tokenizer")
+    return sample.loc[fits, ["prompt", "response"]].reset_index(drop=True), fits.count(False)
 
 
 def stage1_sample_path(samples_dir, seed, abbr, count, response_label_filter="safe",
