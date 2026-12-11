@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Submit one seed's alignment jobs (align.py, DeepSpeed) as a Slurm array on range, and with
-# --eval an evaluation array whose task i starts when training task i succeeds.
+# Submit one seed's alignment jobs (align.py, DeepSpeed) as a Slurm array on range; with --eval
+# each job then evaluates its checkpoint on its own GPUs.
 set -uo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
@@ -12,8 +12,9 @@ Usage: range/train.sh [setting options] [options] [-- align.py options]
   --abbrs ABBR...        Only these groups (default: every WildGuardMix subcategory with enough
                          examples, plus the random and evenly baselines; random_all and
                          evenly_all, the baselines over the whole eligible pool, only if named)
-  --eval                 Also evaluate each checkpoint once it is trained (DELETE_CKPTS=1 then
-                         deletes it; default: kept); saved checkpoints are evaluated right away
+  --eval                 Also evaluate each checkpoint in its training job, on the same GPUs, right
+                         after training (DELETE_CKPTS=1 then deletes it; default: kept); saved
+                         checkpoints are evaluated right away, by an eval array (1 x EVAL_GPU each)
   --eval_only            Only evaluate the saved checkpoints (implies --eval)
   --dry_run              Print the plan and sbatch commands without submitting
 
@@ -24,7 +25,8 @@ evaluated are skipped, so rerunning resumes; a checkpoint or scores from other t
 settings (a stale fingerprint, train_jobs.py) stop the submission unless OVERWRITE_STALE=1
 retrains them. Each training job uses TRAIN_NGPUS (2) x TRAIN_GPU (h200), EFFECTIVE_BATCH (32),
 MICRO_BATCH (4), LEARNING_RATE (1e-5) and DS_CONFIG (ZeRO-2).
-Logs: log/slurm/align_<job>_<task>.log and eval_<job>_<task>.log; the plan of a submission is
+Logs: log/slurm/align_<job>_<task>.log (training and its evaluation) and eval_<job>_<task>.log
+(saved checkpoints); the plan of a submission is
 log/slurm/jobs_<stamp>.tsv (line i+1 = task i). DEPENDENCY (e.g. afterany:<job>) delays the
 training array until that job ends.
 EOF
@@ -129,22 +131,17 @@ eval_opts+=(--cpus-per-task="$EVAL_CPUS" --mem="$EVAL_MEM" --time="$EVAL_TIME"
 if (( ${#train_lines[@]} )); then
     printf '%s\n' "${train_lines[@]}" > "$train_tsv"
     n=${#train_lines[@]}
+    eval_dir=-
+    (( eval )) && eval_dir=$results
     train_id=$(sbatch_or_echo --job-name="align_s$seed" --array="0-$((n - 1))%$MAX_TRAIN" \
         ${DEPENDENCY:+--dependency="$DEPENDENCY" --kill-on-invalid-dep=yes} \
         --gres="gpu:$TRAIN_GPU:$TRAIN_NGPUS" --cpus-per-task="$TRAIN_CPUS" \
         --mem="$TRAIN_MEM" --time="$TRAIN_TIME" --output="$LOG_DIR/align_%A_%a.log" \
-        "$RANGE_DIR/train.sbatch" "$train_tsv" "$ckpt_dir" "${align_args[@]}") || exit
+        "$RANGE_DIR/train.sbatch" "$train_tsv" "$ckpt_dir" "$eval_dir" "$delete" \
+        "${align_args[@]}") || exit
     echo "Training: array $train_id, $n job(s) on $TRAIN_NGPUS x $TRAIN_GPU, $MAX_TRAIN at a time" \
          "(plan: $train_tsv)"
-    if (( eval )); then
-        eval_id=$(sbatch_or_echo --job-name="eval_s$seed" --array="0-$((n - 1))%$MAX_EVAL" \
-            --dependency="aftercorr:$train_id" "${eval_opts[@]}" \
-            --output="$LOG_DIR/eval_%A_%a.log" \
-            "$RANGE_DIR/eval.sbatch" "$train_tsv" "$delete" --output_dir "$results") || exit
-        # Training task i releases (or, if it fails, cancels) eval task i itself; see train.sbatch.
-        (( dry_run )) || echo "$eval_id" > "$train_tsv.eval_id"
-        echo "Evaluation: array $eval_id on 1 x $EVAL_GPU, each after its training job"
-    fi
+    (( eval )) && echo "Evaluation: in each training job, on its $TRAIN_NGPUS GPUs"
 fi
 if (( eval && ${#saved_lines[@]} )); then
     printf '%s\n' "${saved_lines[@]}" > "$saved_tsv"

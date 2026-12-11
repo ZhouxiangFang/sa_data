@@ -3,16 +3,18 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 # One align.py job of a training array (range/train.sh submits it):
-#   train.sbatch JOBS_TSV OUTPUT_DIR [align.py options]
+#   train.sbatch JOBS_TSV OUTPUT_DIR EVAL_DIR DELETE [align.py options]
 # Task i trains line i+1 of JOBS_TSV (train_jobs.py output: model, group, checkpoint, status)
-# with DeepSpeed on every GPU of the allocation.
+# with DeepSpeed on every GPU of the allocation. Unless EVAL_DIR is -, it then evaluates the
+# checkpoint on the same GPUs (eval.py --gpus, scores in EVAL_DIR), so the evaluation does not
+# queue again for a GPU; DELETE=1 deletes the checkpoint once its evaluation succeeds.
 set -uo pipefail
 source "${RANGE_DIR:?submit with range/train.sh}/common.sh"
 python -c 'import deepspeed, torch, transformers; print("DeepSpeed", deepspeed.__version__, "torch",
     torch.__version__, "transformers", transformers.__version__, "from", deepspeed.__file__)' 2>&1 | grep '^DeepSpeed'
 
-jobs_tsv=$1 output_dir=$2
-shift 2
+jobs_tsv=$1 output_dir=$2 eval_dir=$3 delete=$4
+shift 4
 IFS=$'\t' read -r model abbr checkpoint _ < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$jobs_tsv")
 [[ -n ${checkpoint:-} ]] || { echo "No line $((SLURM_ARRAY_TASK_ID + 1)) in $jobs_tsv" >&2; exit 2; }
 echo "$(date '+%F %T') $(basename "$checkpoint") on $(hostname), GPUs ${CUDA_VISIBLE_DEVICES:-?}"
@@ -39,16 +41,16 @@ kill "$sampler" 2>/dev/null
 awk -F', ' '$2 > peak[$1] { peak[$1] = $2; total[$1] = $3 }
             END { for (g in peak) printf "Peak memory on GPU %s: %d of %d MiB\n", g, peak[g], total[g] }' "$mem_log"
 rm -f -- "$mem_log"
-# With train.sh --eval, eval task i waits on this task (aftercorr), but on 2026-11-06 evals 19+
-# of array 383824 kept aftercorr:383741_*(unfulfilled) hours after their training succeeded
-# (Slurm had probably purged the finished tasks' records; MinJobAge is 300 s). So the training
-# task clears its eval's dependency itself, or cancels the eval if training failed.
-if [[ -s $jobs_tsv.eval_id ]]; then
-    eval_task=$(<"$jobs_tsv.eval_id")_$SLURM_ARRAY_TASK_ID
-    if (( status == 0 )); then
-        scontrol update JobId="$eval_task" Dependency= && echo "Released eval $eval_task"
-    else
-        scancel "$eval_task" && echo "Cancelled eval $eval_task"
+if (( status == 0 )) && [[ $eval_dir != - ]]; then
+    IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-0}"
+    echo "$(date '+%F %T') eval $(basename "$checkpoint") on ${#gpus[@]} GPU(s)"
+    python "$SA_DIR/eval.py" --model "$checkpoint" --output_dir "$eval_dir" \
+        --responses_root "$RESPONSES_ROOT" --gpus "${#gpus[@]}"
+    status=$?
+    if (( status == 0 && delete )) && [[ -d $checkpoint && ! -L $checkpoint
+                                         && -f $checkpoint/config.json
+                                         && $(basename "$checkpoint") =~ _seed[0-9]+$ ]]; then
+        rm -rf -- "$checkpoint" && echo "Deleted $checkpoint"
     fi
 fi
 echo "$(date '+%F %T') exit $status"

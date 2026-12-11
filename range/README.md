@@ -6,8 +6,8 @@ overridden through the environment. Every job runs in the `nlp` env (`../ENVIRON
 | Script | What it does |
 | --- | --- |
 | `prefetch.sh` | Run once: caches the models and datasets in `/scratch/zf28/huggingface` |
-| `run.sh` | One seed of stage 1 or 2: (select →) base evals, train array → eval array, diversity, post |
-| `train.sh` | Training array (`--eval` adds the eval array, `--eval_only` evaluates saved checkpoints) |
+| `run.sh` | One seed of stage 1 or 2: (select →) base evals, train array (each job also evaluates), diversity, post |
+| `train.sh` | Training array (`--eval`: each job then evaluates its checkpoint; `--eval_only` evaluates saved checkpoints) |
 | `eval.sh` | Eval array for any models |
 | `gpu.sh` | Any one-GPU command (`GPUS=0`: CPU only) |
 | `post.sh` | Figures and (stage 1) correlations; CPU, runs anywhere |
@@ -59,7 +59,9 @@ Tags and embeddings are cached in `$SELECTION_CACHE/<tagger>/<dataset>/` (common
 Defaults: training on 2 × H200 with ZeRO-2 (`ds_zero2.json`, DeepSpeed ≥ 0.19.6: 0.17.6–0.19.5
 compute wrong ZeRO-2 gradients with accumulation, and `train.sh` refuses them), micro-batch 4 × 4
 accumulation (effective batch 32), lr 1e-5 (an lr × batch ablation: vs 5e-6 it left harm unchanged,
-cut over-refusal 3.4 points and cost 2 IFEval points). Eval on one H200 or H100
+cut over-refusal 3.4 points and cost 2 IFEval points). A training job evaluates its checkpoint
+right after training on its own 2 GPUs (`eval.py --gpus 2`, half the prompts each; no second wait
+in the queue); other evals (base models, saved checkpoints) run on one H200 or H100
 (`EVAL_GPU=hopper`). At most `MAX_TRAIN=8` training and `MAX_EVAL=16` eval jobs run at once.
 Checkpoints are kept after evaluation (`DELETE_CKPTS=1` deletes each once it is evaluated) and
 never reused silently: each stores a fingerprint of its base model, seed, training settings and

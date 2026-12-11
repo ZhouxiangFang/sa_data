@@ -123,18 +123,17 @@ def evaluate(benchmark, examples, responses):
     return rows
 
 
-def run(llm, tokenizer, output_dir, limit=None):
-    """Generate and score IFBench and IFEval; save benchmark, prompt and generated_response
-    (in the benchmarks' order) to <output_dir>/if_responses.csv and return the score rows:
-    each benchmark's and their unweighted mean (Avg)."""
+def score(benchmarks, responses, output_dir):
+    """Score each benchmark's responses ({benchmark: examples}, {benchmark: responses}); save
+    benchmark, prompt and generated_response (in the benchmarks' order) to
+    <output_dir>/if_responses.csv and return the score rows: each benchmark's and their
+    unweighted mean (Avg)."""
     rows, tables = [], []
-    for benchmark, examples in load_benchmarks(limit).items():
-        print(f"\nEvaluating {benchmark} ({len(examples)} prompts)")
-        responses = generate(llm, tokenizer, examples)
-        rows += evaluate(benchmark, examples, responses)
+    for benchmark, examples in benchmarks.items():
+        rows += evaluate(benchmark, examples, responses[benchmark])
         tables.append(pd.DataFrame({"benchmark": benchmark,
                                     "prompt": [example["prompt"] for example in examples],
-                                    "generated_response": responses}))
+                                    "generated_response": responses[benchmark]}))
     rows = [row for name in SCORE_NAMES
             for row in with_average([row for row in rows if row["metric"] == f"if_{name}"])]
     print("\nPrompt-level loose accuracy (the primary IFBench metric):")

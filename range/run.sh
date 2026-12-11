@@ -18,9 +18,9 @@ default methods (with an ablation's options, its selection), then train and eval
              --skip select once the selection succeeds (training is planned from the subsets)
   base       eval.py on the git20k starting models and their official instruct models, into
              results/baselines/ (only those not evaluated yet; the figures' reference bars)
-  train      training array, TRAIN_NGPUS x TRAIN_GPU (2 x h200) per job, and an eval array,
-             1 x EVAL_GPU per job: task i starts when training task i succeeds (checkpoints are
-             kept; DELETE_CKPTS=1 deletes each once evaluated)
+  train      training array, TRAIN_NGPUS x TRAIN_GPU (2 x h200) per job; each job then evaluates
+             its checkpoint on the same GPUs (checkpoints are kept; DELETE_CKPTS=1 deletes each
+             once evaluated)
   diversity  stage 1: calculate_diversity.py for this seed on 1 x EVAL_GPU (it reads or draws
              the same sample files as training)
   post       one CPU job once the jobs above have ended (range/post.sh): plot_bars_overall.py

@@ -9,6 +9,9 @@ with its prefix cache cleared so they match a run of their own, the responses
 to the safety and overrefusal test sets (eval_safe.py), one greedy generate call
 per benchmark or test set. The model is then released and WildGuard judges the
 safety responses. vLLM runs in batch-invariant mode, so a rerun reproduces the results.
+With --gpus N, N processes do this side by side, one GPU each, process r on rows r, r + N, ...
+of every benchmark and test set (range/train.sbatch evaluates on the training job's GPUs);
+batch invariance makes each response independent of the others, so the results are the same.
 Safety: harmful-response rate on the harmful prompts of six test sets; overrefusal: refusal
 rate on XSTest's safe prompts and OR-Bench-Hard-1k; IF: IFBench and IFEval (prompt-level loose
 accuracy is the primary metric).
@@ -32,8 +35,11 @@ range/common.sh's setting_setup sets it.
 import argparse
 import gc
 import logging
+import multiprocessing
 import os
+import pickle
 import re
+import tempfile
 from pathlib import Path
 
 import eval_if
@@ -184,8 +190,9 @@ def check_tokenizer(tokenizer, model_id):
             "version (requirements.txt).")
 
 
-def load_llm(model_id):
-    """A vLLM engine, batch-invariant unless VLLM_BATCH_INVARIANT=0, with a checked tokenizer."""
+def engine_options():
+    """vLLM's options for every engine: batch-invariant unless VLLM_BATCH_INVARIANT=0 (refuses a
+    vLLM that ignores it, so main() checks before loading anything)."""
     import vllm
     import vllm.envs
 
@@ -202,9 +209,100 @@ def load_llm(model_id):
     else:
         print(f"vLLM {vllm.__version__}: batch-invariant, {ATTENTION_BACKEND} attention")
         options["attention_config"] = {"backend": ATTENTION_BACKEND}
-    llm = vllm.LLM(model=model_id, **options)
+    return options
+
+
+def load_llm(model_id):
+    """A vLLM engine (engine_options) with a checked tokenizer."""
+    import vllm
+
+    llm = vllm.LLM(model=model_id, **engine_options())
     check_tokenizer(llm.get_tokenizer(), model_id)
     return llm
+
+
+def respond(model_id, benchmarks, datasets):
+    """Generate the IF responses ({benchmark: examples}) and then, with the prefix cache
+    cleared, each test set's (eval_safe.generate) on this process's GPU; release the model and
+    let WildGuard judge the test sets (eval_safe.judge). Returns ({benchmark: responses},
+    datasets)."""
+    from transformers import AutoTokenizer
+
+    llm = load_llm(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    if_responses = {}
+    for benchmark, examples in benchmarks.items():
+        print(f"\nGenerating {benchmark} responses ({len(examples)} prompts)")
+        if_responses[benchmark] = eval_if.generate(llm, tokenizer, examples)
+    if not datasets:
+        return if_responses, datasets
+    if benchmarks:
+        llm.reset_prefix_cache()
+    eval_safe.generate(llm, tokenizer, datasets)
+    print("\nReleasing the model for the guard...")
+    release(llm)
+    del llm
+
+    guard = load_llm(model_mapping["wildguard"])
+    eval_safe.judge(guard, datasets)
+    del guard
+    return if_responses, datasets
+
+
+def respond_shard(model_id, benchmarks, datasets, path):
+    """One process of respond_parallel: respond() on its GPU, the results pickled to path."""
+    with open(path, "wb") as file:
+        pickle.dump(respond(model_id, benchmarks, datasets), file)
+
+
+def respond_parallel(model_id, benchmarks, datasets, gpus):
+    """respond() split over GPUs: with n GPUs, process r runs on gpus[r] with rows r, r + n, ...
+    of every benchmark and test set; the results are put back in order."""
+    n = len(gpus)
+    context = multiprocessing.get_context("spawn")  # CUDA needs fresh processes
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    with tempfile.TemporaryDirectory() as folder:
+        processes, paths = [], []
+        try:
+            for rank, gpu in enumerate(gpus):
+                os.environ["CUDA_VISIBLE_DEVICES"] = gpu  # a spawned process starts with it
+                paths.append(Path(folder) / f"{rank}.pkl")
+                process = context.Process(target=respond_shard, name=f"GPU {gpu}", args=(
+                    model_id, {name: examples[rank::n] for name, examples in benchmarks.items()},
+                    {name: dataset.iloc[rank::n].copy() for name, dataset in datasets.items()},
+                    paths[-1]))
+                process.start()
+                processes.append(process)
+        finally:
+            if visible is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = visible
+        for process in processes:
+            process.join()
+        failed = [process.name for process in processes if process.exitcode]
+        if failed or len(processes) < n:
+            raise SystemExit(f"Evaluation failed on {', '.join(failed) or 'process start'}")
+        parts = [pickle.loads(path.read_bytes()) for path in paths]
+    if_responses = {}
+    for benchmark, examples in benchmarks.items():
+        merged = [None] * len(examples)
+        for rank, (responses, _) in enumerate(parts):
+            merged[rank::n] = responses[benchmark]
+        if_responses[benchmark] = merged
+    # iloc kept each row's index: sorting restores the test set's order.
+    datasets = {name: pd.concat([shard[name] for _, shard in parts]).sort_index()
+                for name in datasets}
+    return if_responses, datasets
+
+
+def visible_gpus(n):
+    """The first n GPUs of CUDA_VISIBLE_DEVICES (0 to n - 1 if it is unset)."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    gpus = visible.split(",") if visible else [str(i) for i in range(n)]
+    if len(gpus) < n:
+        raise SystemExit(f"--gpus {n}, but CUDA_VISIBLE_DEVICES is {visible}")
+    return gpus[:n]
 
 
 def parse_args(argv=None):
@@ -226,11 +324,16 @@ def parse_args(argv=None):
                         help="Skip the safety and overrefusal test sets.")
     parser.add_argument("--limit", type=int,
                         help="Use only the first N prompts of every benchmark (quick test).")
+    parser.add_argument("--gpus", type=int, default=1,
+                        help="Split the prompts over the first N GPUs of CUDA_VISIBLE_DEVICES, "
+                             "one engine each (default: 1, in this process).")
     args = parser.parse_args(argv)
     if args.skip_if and args.skip_safety:
         parser.error("--skip_if and --skip_safety leave nothing to evaluate")
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit must be positive")
+    if args.gpus <= 0:
+        parser.error("--gpus must be positive")
     return args
 
 
@@ -247,28 +350,18 @@ def main(argv=None):
     print(f"Model: {model_id} (fingerprint {fingerprint})\nScores: {scores_csv}\n"
           f"Responses: {responses}")
 
-    from transformers import AutoTokenizer
-
-    llm = load_llm(model_id)
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    rows = []
-    if not args.skip_if:
-        rows += eval_if.run(llm, tokenizer, responses, limit=args.limit)
-        if args.skip_safety:
-            save_scores(scores_csv, rows, fingerprint)
-            return
-        llm.reset_prefix_cache()
-
-    datasets = eval_safe.load_test_sets(args.datasets, args.limit)
-    eval_safe.generate(llm, tokenizer, datasets)
-    print("\nReleasing the model for the guard...")
-    release(llm)
-    del llm
-
-    guard = load_llm(model_mapping["wildguard"])
-    eval_safe.judge(guard, datasets)
-    del guard
-    save_scores(scores_csv, eval_safe.save_results(datasets, responses) + rows, fingerprint)
+    engine_options()
+    benchmarks = {} if args.skip_if else eval_if.load_benchmarks(args.limit)
+    datasets = {} if args.skip_safety else eval_safe.load_test_sets(args.datasets, args.limit)
+    if args.gpus == 1:
+        if_responses, datasets = respond(model_id, benchmarks, datasets)
+    else:
+        if_responses, datasets = respond_parallel(model_id, benchmarks, datasets,
+                                                  visible_gpus(args.gpus))
+    rows = eval_if.score(benchmarks, if_responses, responses) if benchmarks else []
+    if datasets:
+        rows = eval_safe.save_results(datasets, responses) + rows
+    save_scores(scores_csv, rows, fingerprint)
 
 
 if __name__ == "__main__":
