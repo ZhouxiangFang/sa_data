@@ -310,6 +310,7 @@ def gap_stats(summary, sizes):
 def draw_size_gap(ax, stats, sizes):
     """The mean best-to-worst gap (labelled), shaded ±1 SD across the datasets."""
     xs = np.arange(len(sizes))
+    stats = stats.assign(std=stats["std"].fillna(0))  # one dataset: no SD, no band
     ax.fill_between(xs, stats["mean"] - stats["std"], stats["mean"] + stats["std"],
                     color=ACCENT, alpha=0.18, linewidth=0, zorder=1)
     ax.plot(xs, stats["mean"], color=ACCENT, linewidth=2.5, marker="o", markersize=7,
