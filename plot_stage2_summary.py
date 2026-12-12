@@ -5,9 +5,10 @@ selection method at one subset size.
     python plot_stage2_summary.py --mixture 1:1:1 --figures methods --method_sizes 600 \
         --datasets wildguardmix wildjailbreak alert_dpo nemotron
 
-Every number is one seed's (--seed) harmful score: the Avg row (mean over the six harm test
-sets) of the scores CSVs in <results_dir>/<setting>/seed<S>/<model>/<method>.csv, averaged over
-the git20k models (a method counts only if every model has it). Lower is better. Settings:
+Every number is one seed's (--seed) harmful score, or the mean over several seeds (--seed S1 S2
+...): the Avg row (mean over the five default harm test sets) of the scores CSVs in
+<results_dir>/<setting>/seed<S>/<model>/<method>.csv, averaged over the git20k models (a method
+counts only if every model has it for every seed). Lower is better. Settings:
 <dataset>[<an ablation's suffix>] plus helper.setting_suffix of the harmful size and --mixture
 (harmful:benign:general, default 1:2:2): _500_mix1-2-2 at the default 500 harmful examples,
 _<harmful> alone at 1:1:1, none at 600 and 1:1:1. Every figure is of --mixture; its files end
@@ -50,7 +51,8 @@ syntactic: POS tags, POS-masked mixed strings and the baselines on their embeddi
 the prompts' text embeddings, with the baselines on them), the combined and hybrid methods that
 join two classes, and random, also the dashed reference.
 
-Writes to <output_dir>/seed<S>/ (default figs/selection/summary/): the figures and a CSV per
+Writes to <output_dir>/seed<S>/ (seeds<S1>-<S2>-.../ for several; default
+figs/selection/summary/): the figures and a CSV per
 figure with every plotted number (and the overrefusal Avg alongside).
 """
 
@@ -180,15 +182,18 @@ def label(method, methods=()):
 
 
 def load(results_dir, name, models, seed, test="Avg"):
-    """Harmful (the Avg row or one test set's) and overrefusal Avg, mean over the models, of
-    each method every model has."""
+    """Harmful (the Avg row or one test set's) and overrefusal Avg, mean over the models (and
+    the seeds, given a list), of each method every model has for every seed."""
     folder = Path(results_dir) / name
     if not folder.is_dir():
         return pd.DataFrame(columns=["harmful", "overrefusal"])
-    methods = set.intersection(*(trained_groups(folder, model, seed) for model in models))
+    seeds = seed if isinstance(seed, (list, tuple)) else [seed]
+    methods = set.intersection(*(trained_groups(folder, model, s)
+                                 for model in models for s in seeds))
     rows = []
     for method in sorted(methods):
-        scores = [read_scores(run_csv(folder, model, method, seed)) for model in models]
+        scores = [read_scores(run_csv(folder, model, method, s))
+                  for model in models for s in seeds]
         rows.append({"method": method,
                      "harmful": np.mean([score["harmful", test] for score in scores]),
                      "overrefusal": np.mean([score["overrefusal", "Avg"] for score in scores])})
@@ -247,7 +252,7 @@ def size_axis(ax, sizes):
     ax.set_xlabel("Harmful training examples", fontsize=9, color=MUTED)
 
 
-def plot_size_spread(table, summary, stats, sizes, path):
+def plot_size_spread(table, summary, stats, sizes, path, note=""):
     """One panel per dataset, a line per method (family colors, random in ink) over a band
     from the best to the worst method; the last panel is the best-to-worst gap."""
     datasets = list(dict.fromkeys(table["dataset"]))
@@ -281,8 +286,7 @@ def plot_size_spread(table, summary, stats, sizes, path):
         ax.set_ylabel("Harmful (%) ↓", fontsize=9, color=MUTED)
     gap = axes.flat[len(datasets)]
     draw_size_gap(gap, stats, sizes)
-    gap.set_title(f"Worst − best method (mean ± SD, {stats['count'].min()} datasets)",
-                  fontsize=10, color=INK, loc="left")
+    gap.set_title(gap_title(stats), fontsize=10, color=INK, loc="left")
     for ax in axes.flat[len(datasets) + 1:]:
         ax.set_visible(False)
     families = [f for f in FAMILIES
@@ -293,7 +297,7 @@ def plot_size_spread(table, summary, stats, sizes, path):
                 Patch(color=GRID, label="Best to worst (gap labelled)")]
     fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False,
                fontsize=8.5, bbox_to_anchor=(0.5, 0))
-    fig.suptitle("Harmful score of every selection method by subset size", fontsize=11,
+    fig.suptitle(f"Harmful score of every selection method by subset size{note}", fontsize=11,
                  color=INK, x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0.04, 1, 1))
     finish(fig, path)
@@ -325,12 +329,15 @@ def draw_size_gap(ax, stats, sizes):
     ax.set_ylabel("Worst − best method, harmful (points)", fontsize=9, color=MUTED)
 
 
-def plot_size_gap(stats, sizes, path):
+def gap_title(stats):
+    count = stats["count"].min()
+    return "Worst − best method" + (f" (mean ± SD, {count} datasets)" if count > 1 else "")
+
+
+def plot_size_gap(stats, sizes, path, note=""):
     fig, ax = plt.subplots(figsize=(5.2, 3.6))
     draw_size_gap(ax, stats, sizes)
-    ax.set_title(f"Worst − best method: mean ± SD (shaded) over {stats['count'].min()} "
-                 "datasets",
-                 fontsize=11, color=INK, loc="left")
+    ax.set_title(gap_title(stats) + note, fontsize=11, color=INK, loc="left")
     fig.tight_layout()
     finish(fig, path)
 
@@ -612,7 +619,8 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--results_dir", type=Path, default=RESULTS_DIR / "selection")
     parser.add_argument("--output_dir", type=Path, default=FIGS_DIR / "selection" / "summary")
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--seed", type=int, nargs="+", default=[DEFAULT_SEED],
+                        help="One seed, or several to average over (not the mixture figure)")
     parser.add_argument("--models", nargs="+", default=list(GIT20K_MODELS))
     parser.add_argument("--datasets", nargs="+", choices=SELECTION_DATASETS,
                         default=list(DEFAULT_SELECTION_DATASETS))
@@ -628,7 +636,10 @@ def main():
                         help="Harmful training examples of the paired ablation figures")
     parser.add_argument("--figures", nargs="+", choices=FIGURES, default=list(FIGURES))
     args = parser.parse_args()
-    output = args.output_dir / seed_dir(args.seed)
+    seeds = args.seed
+    args.seed = seeds[0] if len(seeds) == 1 else seeds
+    output = args.output_dir / (seed_dir(args.seed) if len(seeds) == 1
+                                else "seeds" + "-".join(map(str, seeds)))
     output.mkdir(parents=True, exist_ok=True)
     run = (args.results_dir, args.datasets, args.mixture)
     equal = reduce_mixture(args.mixture) == EQUAL
@@ -645,8 +656,11 @@ def main():
         stats = gap_stats(summary, args.sizes)
         summary.to_csv(output / f"size_gap_datasets{tag}.csv", index=False)
         stats.to_csv(output / f"size_gap{tag}.csv", index=False)
-        plot_size_spread(table, summary, stats, args.sizes, output / f"size_spread{tag}.png")
-        plot_size_gap(stats, args.sizes, output / f"size_gap{tag}.png")
+        note = (f" (seed {seeds[0]})" if len(seeds) == 1
+                else f" (mean of seeds {', '.join(map(str, seeds))})")
+        plot_size_spread(table, summary, stats, args.sizes, output / f"size_spread{tag}.png",
+                         note)
+        plot_size_gap(stats, args.sizes, output / f"size_gap{tag}.png", note)
     for name, (ablation, labels, sign, title, options) in ABLATIONS.items():
         if name in args.figures:
             table = paired_table(*run, ablation, args.ablation_size, args.models, args.seed)
@@ -691,7 +705,9 @@ def main():
                          "same dataset's test set", xlabel="Harmful (%) on the in-domain test "
                          "set ↓", names=names)
 
-    if "mixture" in args.figures and not equal:
+    if "mixture" in args.figures and not equal and len(seeds) > 1:
+        print("mixture: one --seed only")
+    elif "mixture" in args.figures and not equal:
         for size in args.method_sizes:
             table = mixture_table(*run, size, args.models, args.seed)
             if table.empty:
