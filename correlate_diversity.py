@@ -4,8 +4,8 @@
     python correlate_diversity.py --results_dir ../results/correlations/refusal_500
 
 A run's harmful score is the harmful Avg row of its scores CSV,
-<results_dir>/seed<S>/<model>/<abbr>.csv: the mean harmful-response rate over the six harm test
-sets (eval.py). Each run is paired with the diversity of its own training sample (same group and
+<results_dir>/seed<S>/<model>/<abbr>.csv: the mean harmful-response rate over the five default harm
+test sets (eval.py). Each run is paired with the diversity of its own training sample (same group and
 seed: <results_dir>/diversity/<embedder>/seed<S>.csv, from calculate_diversity.py). A point is
 one training group (subcategory, random or evenly):
   <model>   that model's harmful score and the diversity, averaged over its seeds

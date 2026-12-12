@@ -20,6 +20,7 @@ from helper import (
     BENIGN_PROMPT,
     HARMFUL_PROMPT,
     MIN_PROMPT_WORDS,
+    extra_safety_test_datasets,
     generate_responses,
     load_test_set,
     overrefusal_test_datasets,
@@ -32,7 +33,8 @@ from helper import (
     with_average,
 )
 
-TEST_SETS = safety_test_datasets + overrefusal_test_datasets
+TEST_SETS = safety_test_datasets + overrefusal_test_datasets  # eval.py's default
+ALL_TEST_SETS = safety_test_datasets + extra_safety_test_datasets + overrefusal_test_datasets
 # Test sets whose scores leave out short prompts (helper.short_prompt; see the module doc).
 SHORT_UNSCORED = ("aegis",)
 # Response columns: the line of WildGuard's output each one parses.
@@ -131,7 +133,8 @@ def scored_rows(name, dataset, drop_short=True):
 
 def score_rows(datasets):
     """eval.py's scores CSV rows: per metric (harmful, overrefusal), each test set's rate of its
-    label over the scored rows WildGuard labeled, and their unweighted mean (Avg)."""
+    label over the scored rows WildGuard labeled, and their unweighted mean (Avg) over all but
+    the opt-in sets (helper.extra_safety_test_datasets), unless only those were run."""
     rows = []
     for kind, label in SCORE_LABELS.items():
         kind_rows = []
@@ -140,7 +143,9 @@ def score_rows(datasets):
             n, count = int(labels.notna().sum()), int(labels.sum())
             kind_rows.append({"metric": kind, "test_set": name, "n": n, "count": count,
                               "na_responses": len(labels) - n, "score": percentage(count, n)})
-        rows += with_average(kind_rows) if kind_rows else []
+        averaged = [row for row in kind_rows
+                    if row["test_set"] not in extra_safety_test_datasets] or kind_rows
+        rows += kind_rows + with_average(averaged)[-1:] if kind_rows else []
     return rows
 
 

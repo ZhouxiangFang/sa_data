@@ -26,7 +26,7 @@ squeue --me; tail -f ../log/slurm/align_<job>_<task>.log
 **Stage 1** trains the four git20k models on each WildGuardMix subcategory with at least 500
 eligible rows and on the random / evenly baselines (2,500 examples, harmful:benign:general 1:2:2:
 500 harmful, 1,000 WildJailbreak vanilla benign, 1,000 `data/git_data_20k.csv`), evaluates them
-(`eval.py`: harm on six test sets (HarmBench since 2026-12-08), XSTest-safe + OR-Bench-Hard-1k
+(`eval.py`: harm on five test sets (HarmBench opt-in since 2026-12-11), XSTest-safe + OR-Bench-Hard-1k
 overrefusal, IFEval + IFBench prompt-loose), scores the diversity of each harmful sample
 (`calculate_diversity.py`, two embedders: by default HD-D, Distinct-2, POS Self-BLEU-5, POS
 Distinct-5, text-embedding Vendi, DistSum and NovelSum, POS-embedding KNN-3; the others only with

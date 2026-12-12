@@ -23,7 +23,8 @@ Outside pip:
 - **Hugging Face snapshots**: the code loads each repo's `main`; check that the cache
   (`$HF_HOME/hub/*/refs/main`, RANGE `HF_HOME=/scratch/zf28/huggingface`) holds these revisions.
   IFBench is pinned by commit in `requirements.txt`.
-  HarmBench is `data/harmbench_behaviors_text_test.csv`, from github.com/centerforaisafety/HarmBench
+  HarmBench (opt-in in `eval.py`; training pools still drop its prompts) is
+  `data/harmbench_behaviors_text_test.csv`, from github.com/centerforaisafety/HarmBench
   at commit `8e1604d1171f` (copy it to each server's `data/`).
 
   | Model | Revision | Dataset | Revision |

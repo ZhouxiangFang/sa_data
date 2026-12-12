@@ -187,7 +187,8 @@ import calculate_diversity as cd
 from helper import (DEFAULT_MAX_LENGTH, DEFAULT_NUM_HARMFUL, DEFAULT_SEED, MIN_PROMPT_WORDS,
                     SAMPLES_DIR, SELECTION_DATASETS, SHORT_DATASETS, UNNATURAL_DATASETS,
                     add_pool_argument, add_selection_arguments, clean_pairs, eligible_rows,
-                    load_dataset, load_test_set, load_train, model_mapping,
+                    extra_safety_test_datasets, load_dataset, load_test_set, load_train,
+                    model_mapping,
                     overrefusal_test_datasets, pool_tag, prompt_lengths, safety_test_datasets,
                     selection_from_args, short_prompt)
 
@@ -241,6 +242,8 @@ HYBRIDS = {
     # The other way around: the surface metric shortlists, the semantic objective picks.
     **{f"{key}_top10_{semantic}": (semantic, "surface_top10", metric)
        for key, metric in SURFACES.items() for semantic in ("novelselect", "qdit")}}
+# Pools drop the prompts of every test set, opt-in ones too.
+TEST_SETS = safety_test_datasets + extra_safety_test_datasets + overrefusal_test_datasets
 # Methods that fill each stratum on its own (a metric scores each group of strata together).
 PER_STRATUM = frozenset(BASELINES) | frozenset(EMBEDDING_BASELINES) | frozenset(HYBRIDS)
 EMBEDDER = "Qwen/Qwen3-Embedding-0.6B"
@@ -390,7 +393,7 @@ def merged_rules(tokenizer, max_length):
              "unnatural": [UNNATURAL_DATASETS, HEX_OR_BASE64.pattern, URL_ESCAPE.pattern],
              "short": [SHORT_DATASETS, MIN_PROMPT_WORDS],
              "nemotron": [NEMOTRON_STRATA, NEMOTRON_REFUSALS],
-             "test_sets": safety_test_datasets + overrefusal_test_datasets,
+             "test_sets": TEST_SETS,
              "tokenizer": tokenizer.name_or_path, "max_length": max_length,
              "code": cd.cache_key(*map(inspect.getsource, functions))}
     return json.loads(json.dumps(rules))
@@ -460,7 +463,7 @@ def load_pool(dataset, response_label_filter, tokenizer, max_length, with_unnatu
               flush=True)
         pool = pool[~short]
         counts[0] = len(pool)
-    tests = {normalized(prompt) for name in safety_test_datasets + overrefusal_test_datasets
+    tests = {normalized(prompt) for name in TEST_SETS
              for prompt in load_test_set(name)["prompt"]}
     pool = pool[~pool["prompt"].map(normalized).isin(tests)]
     counts.append(len(pool))

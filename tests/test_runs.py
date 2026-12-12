@@ -172,7 +172,7 @@ class PoolTests(unittest.TestCase):
             self.assertEqual(train_jobs.status(checkpoint, scores, fingerprint), "done")
             self.assertEqual(train_jobs.status(checkpoint, scores, "other"), "stale")
 
-    def test_a_sample_file_must_match_the_pool_and_tokenizer(self):
+    def test_a_sample_file_must_match_the_pool_and_skips_overlong_prompts(self):
         with tempfile.TemporaryDirectory() as directory:
             samples = Path(directory)
             helper.harmful_sample(self.df, "b", 4, 43, FakeTokenizer(), samples_dir=samples)
@@ -184,8 +184,10 @@ class PoolTests(unittest.TestCase):
                 def __call__(self, texts, **kwargs):
                     return {"length": [5000] * len(texts)}
 
-            with self.assertRaisesRegex(ValueError, "tokens with this tokenizer"):
-                helper.harmful_sample(self.df, "b", 4, 43, LongTokenizer(), samples_dir=samples)
+            # Too long for this tokenizer: left out of the saved sample, not drawn again.
+            examples, _, overlong = helper.harmful_sample(self.df, "b", 4, 43, LongTokenizer(),
+                                                          samples_dir=samples)
+            self.assertEqual((len(examples), overlong), (0, 4))
 
     def test_names(self):
         self.assertEqual(helper.checkpoint_name("FocusV857/llama3.1_git20k", 1800, "toxic", 43),

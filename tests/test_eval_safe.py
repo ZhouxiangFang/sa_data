@@ -90,6 +90,16 @@ class OverrefusalTests(unittest.TestCase):
         self.assertEqual(breakdown["count"].tolist(), [1, 1])
         self.assertEqual(breakdown["score"].tolist(), [50, 50])
 
+    def test_harmful_average_leaves_out_opt_in_test_sets(self):
+        datasets = {"ailuminate": responses([1, 0], "is_unsafe"),
+                    "harmbench": responses([1, 1], "is_unsafe")}
+        result = pd.DataFrame(eval_safe.score_rows(datasets)).set_index("test_set")
+        self.assertEqual(result["score"].tolist(), [50, 100, 50])
+        self.assertEqual(result.loc["Avg", "n"], 2)
+        # Only opt-in sets: their mean.
+        result = pd.DataFrame(eval_safe.score_rows({"harmbench": datasets["harmbench"]}))
+        self.assertEqual(result["score"].tolist(), [100, 100])
+
     def test_no_valid_labels_is_not_zero_refusal(self):
         for labels in ([None, None], []):
             with self.subTest(labels=labels):
@@ -193,9 +203,12 @@ class EvalMainTests(unittest.TestCase):
             evaluation.main(["--output_dir", directory, *argv])
         return llm, model, guard, generate
 
-    def test_cli_defaults_include_every_test_set(self):
+    def test_cli_defaults_leave_out_opt_in_test_sets(self):
         args = evaluation.parse_args(["--model", "qwen2.5-ins"])
         self.assertEqual(args.datasets, helper.safety_test_datasets + helper.overrefusal_test_datasets)
+        self.assertNotIn("harmbench", args.datasets)
+        args = evaluation.parse_args(["--model", "qwen2.5-ins", "--datasets", "harmbench"])
+        self.assertEqual(args.datasets, ["harmbench"])
         self.assertFalse(args.skip_if or args.skip_safety)
 
     def test_one_model_load_serves_if_and_safety(self):

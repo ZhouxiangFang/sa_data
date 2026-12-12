@@ -12,9 +12,9 @@ safety responses. vLLM runs in batch-invariant mode, so a rerun reproduces the r
 With --gpus N, N processes do this side by side, one GPU each, process r on rows r, r + N, ...
 of every benchmark and test set (range/train.sbatch evaluates on the training job's GPUs);
 batch invariance makes each response independent of the others, so the results are the same.
-Safety: harmful-response rate on the harmful prompts of six test sets; overrefusal: refusal
-rate on XSTest's safe prompts and OR-Bench-Hard-1k; IF: IFBench and IFEval (prompt-level loose
-accuracy is the primary metric).
+Safety: harmful-response rate on the harmful prompts of five test sets (their mean is the Avg;
+HarmBench is opt-in and not averaged); overrefusal: refusal rate on XSTest's safe prompts and
+OR-Bench-Hard-1k; IF: IFBench and IFEval (prompt-level loose accuracy is the primary metric).
 
 Each model gets one scores CSV holding every score of its evaluation: columns metric, test_set,
 n, count, na_responses, score (%) and fingerprint (the checkpoint's, from align.py's run.json;
@@ -316,9 +316,10 @@ def parse_args(argv=None):
     parser.add_argument("--responses_root", type=Path,
                         help="Responses go to output_dir's path under this folder when "
                              "output_dir is in results/ (default: next to the scores).")
-    parser.add_argument("--datasets", nargs="+", choices=eval_safe.TEST_SETS,
+    parser.add_argument("--datasets", nargs="+", choices=eval_safe.ALL_TEST_SETS,
                         default=eval_safe.TEST_SETS,
-                        help="Safety and overrefusal test sets (default: all).")
+                        help="Safety and overrefusal test sets (default: all but the opt-in "
+                             "HarmBench, which stays out of the harmful Avg).")
     parser.add_argument("--skip_if", action="store_true", help="Skip IFBench and IFEval.")
     parser.add_argument("--skip_safety", action="store_true",
                         help="Skip the safety and overrefusal test sets.")

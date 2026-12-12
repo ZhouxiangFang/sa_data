@@ -9,7 +9,7 @@ For each model and their average: the official instruct model and the git20k sta
 setting (<results_dir>/seed<S>/<model>/<group>.csv; stage 2: the selection methods) ranked by
 harmful score, least harmful first (the random and evenly baselines in bold; their whole-pool
 versions random_all and evenly_all only with --whole_pool). Bars: harmful (the Avg row: mean
-over the six harm test sets), overrefusal (mean of XSTest and OR-Bench-Hard) and IF (mean
+over the five default harm test sets), overrefusal (mean of XSTest and OR-Bench-Hard) and IF (mean
 IFBench / IFEval prompt-level loose accuracy). Several seeds are averaged; the average gives each
 model equal weight. The same figures per harm test set go to <test>/ subfolders.
 Writes to the setting's figs/ folder (helper.figs_dir, e.g. figs/correlations/default/),

@@ -689,8 +689,12 @@ def load_selection(path, count, tokenizer, max_length=DEFAULT_MAX_LENGTH):
 # ---------------------------------------------------------------------------------------------
 # Test sets and the WildGuard judge
 
-safety_test_datasets = ["wildguardmix", "aegis", "wildjailbreak", "ailuminate", "sorry-bench",
-                        "harmbench"]
+# The harm test sets eval.py runs by default; the harmful Avg score is their mean.
+safety_test_datasets = ["wildguardmix", "aegis", "wildjailbreak", "ailuminate", "sorry-bench"]
+# Opt-in harm test sets (eval.py --datasets): scored and saved, but left out of the harmful Avg so
+# every Avg covers the same sets. Training pools still drop their prompts (select_data.py).
+# HarmBench is opt-in since 2026-12-11.
+extra_safety_test_datasets = ["harmbench"]
 # HarmBench's text behaviors, test split (data/, from github.com/centerforaisafety/HarmBench at
 # commit 8e1604d1171f): the 159 standard and 81 contextual ones, a contextual one after its context
 # as HarmBench formats it; not the 80 copyright ones, which need HarmBench's own copyright judge.
