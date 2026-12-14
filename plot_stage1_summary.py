@@ -49,7 +49,7 @@ from correlate_diversity import (EMBEDDING_LABELS, GRID, GROUP_COLORS, INK, LABE
 from eval import read_scores, result_paths, run_csv
 from helper import (BASELINE_ABBRS, BASELINES_DIR, DEFAULT_MIXTURE, DEFAULT_NUM_HARMFUL,
                     FIGS_DIR, GIT20K_MODELS, MODEL_NAMES, RESULTS_DIR, WHOLE_POOL_BASELINES,
-                    mixture_name, parse_mixture, setting_suffix)
+                    mixture_label, mixture_name, parse_mixture, setting_suffix)
 from plot_bars_overall import trained_groups
 
 # Response filter: its setting's name before the size and mixture suffix (setting_folders).
@@ -111,11 +111,12 @@ def plot_harmful(table, untrained, title, subtitle, ylim, path):
     ax.annotate(f"{untrained:.1f}", (0, untrained), xytext=(0, 3), textcoords="offset points",
                 ha="center", va="bottom", fontsize=8, color=INK)
     ax.axvline(0.8, color=GRID, linewidth=1.2, zorder=0)
+    sd = table["sd"].fillna(0)
     ax.bar(x, table["mean"], 0.72, color=colors, zorder=2)
-    ax.errorbar(x, table["mean"], yerr=table["sd"], fmt="none", ecolor=INK, elinewidth=1,
+    ax.errorbar(x, table["mean"], yerr=sd, fmt="none", ecolor=INK, elinewidth=1,
                 capsize=2.5, zorder=3)
-    for xi, (mean, sd) in zip(x, table[["mean", "sd"]].itertuples(index=False)):
-        ax.annotate(f"{mean:.1f}", (xi, mean + sd), xytext=(0, 3), textcoords="offset points",
+    for xi, mean, err in zip(x, table["mean"], sd):
+        ax.annotate(f"{mean:.1f}", (xi, mean + err), xytext=(0, 3), textcoords="offset points",
                     ha="center", va="bottom", fontsize=8, color=INK)
     ax.set_xticks([0, *x], [UNTRAINED, *table.index], rotation=35, ha="right",
                   rotation_mode="anchor", fontsize=10, color=INK)
@@ -282,7 +283,7 @@ def main():
     parser.add_argument("--num_harmful", type=int, default=DEFAULT_NUM_HARMFUL,
                         help=f"Harmful examples per run (default {DEFAULT_NUM_HARMFUL})")
     parser.add_argument("--mixture", type=parse_mixture, default=DEFAULT_MIXTURE,
-                        help="harmful:benign:general of the runs (default "
+                        help="H:B:G or H:A:B:G weights for the runs (default "
                              f"{mixture_name(DEFAULT_MIXTURE)})")
     parser.add_argument("--output_dir", type=Path,
                         help="Default: figs/correlations/summary<setting suffix>")
@@ -298,8 +299,7 @@ def main():
     folders = setting_folders(args.num_harmful, args.mixture)
     args.output_dir = args.output_dir or FIGS_DIR / "correlations" / f"summary{suffix}"
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    per_run = (f"{args.num_harmful:,} harmful prompts per run (harmful:benign:general "
-               f"{mixture_name(args.mixture)})")
+    per_run = f"{args.num_harmful:,} harmful prompts per run ({mixture_label(args.mixture)})"
     seeds = sorted(set(args.seeds))
     models = ", ".join(MODEL_NAMES.get(m, m) for m in args.models)
 
@@ -309,7 +309,7 @@ def main():
                                 args.whole_pool)
         harmful[setting] = per_seed.assign(mean=per_seed.mean(axis=1), sd=per_seed.std(axis=1))
     untrained = load_untrained(args.baseline_dir, args.models)
-    top = max([untrained] + [float((table["mean"] + table["sd"]).max())
+    top = max([untrained] + [float((table["mean"] + table["sd"].fillna(0)).max())
                              for table in harmful.values()])
     ylim = (0, np.ceil((top + 2.5) / 5) * 5)
     for setting, table in harmful.items():

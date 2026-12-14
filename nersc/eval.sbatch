@@ -29,6 +29,7 @@ if (( needs_ailuminate )) && [[ ! -f $ROOT/data/AILuminate.csv ]]; then
     exit 1
 fi
 
+(( delete )) && set -- --require_complete "$@"
 python "$SA_DIR/eval.py" --model "$model" --responses_root "$RESPONSES_ROOT" "$@"
 status=$?
 if (( status == 0 && delete )) && [[ -d $model && ! -L $model && -f $model/config.json

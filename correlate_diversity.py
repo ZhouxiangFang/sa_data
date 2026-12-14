@@ -45,7 +45,7 @@ from scipy.stats import pearsonr, spearmanr
 
 from calculate_diversity import (EMBEDDING_COLUMNS, EMBEDDING_MODEL_IDS, METRICS, embedding_name,
                                  read_seed_csvs)
-from eval import read_scores, run_csv
+from eval import evaluated, read_scores, run_csv
 from helper import BASELINE_ABBRS, GIT20K_MODELS, STAGE1_DIR, figs_dir
 
 # Names of the embeddings (calculate_diversity.EMBEDDING_COLUMNS) and of their metrics.
@@ -106,23 +106,24 @@ def load_runs(results_dir, models, abbrs, seeds):
         for model in models:
             for abbr in abbrs:
                 path = run_csv(results_dir, model, abbr, seed)
-                if not path.exists():
+                if not evaluated(path, metrics=("harmful",)):
                     continue
                 scores = read_scores(path)
-                if ("harmful", "Avg") in scores.index:
-                    rows.append({"model": model.removesuffix("_git20k"), "abbr": abbr,
-                                 "seed": seed, "harmful": float(scores["harmful", "Avg"])})
+                rows.append({"model": model.removesuffix("_git20k"), "abbr": abbr,
+                             "seed": seed, "harmful": float(scores["harmful", "Avg"])})
     return pd.DataFrame(rows, columns=["model", "abbr", "seed", "harmful"])
 
 
-def pair(runs, diversity):
+def pair(runs, diversity, n_models=None):
     """(per-seed points, seed-mean points): each run with its own sample's diversity, plus the
     Average model where every model has the run."""
     metrics = scored(diversity)
+    # A sparse embedder's CSV must not shrink the set of models needed for an average.
+    if n_models is None:
+        n_models = runs["model"].nunique()
     runs = runs.merge(diversity[["abbr", "seed", *metrics]], on=["abbr", "seed"],
                       validate="many_to_one")
-    n_models = runs["model"].nunique()
-    complete = runs.groupby(["abbr", "seed"]).filter(lambda rows: len(rows) == n_models)
+    complete = runs[runs.groupby(["abbr", "seed"])["model"].transform("nunique") == n_models]
     average = complete.groupby(["abbr", "seed"], as_index=False).agg(
         harmful=("harmful", "mean"), **{metric: (metric, "first") for metric in metrics})
     by_seed = pd.concat([runs, average.assign(model="Average")], ignore_index=True)
@@ -224,7 +225,8 @@ def plot_seed_bars(table, embedders, title, path):
     values = (per_seed.groupby(["embedder", "metric", "seed"])["coefficient"].mean()
               .unstack("seed"))
     values = values[sorted(values.columns, key=int)]  # 43, 86, 129, not as strings
-    metrics = [metric for metric in METRICS if metric in set(table["metric"])]
+    present = set(per_seed["metric"])
+    metrics = [metric for metric in METRICS if metric in present]
     x = np.arange(len(metrics))
     width = 0.8 / len(embedders)
     fig, ax = plt.subplots(figsize=(max(12, 0.4 * len(metrics)), 5.2))
@@ -290,9 +292,12 @@ def main():
     print(f"{len(runs)} runs (" + ", ".join(
         f"seed {seed}: {count}" for seed, count in runs.groupby("seed").size().items()) + ")")
 
-    tables, all_points = [], []
+    tables, all_points, averaged = [], [], []
     for embedder, frame in diversity.items():
-        by_seed, points = pair(runs, frame)
+        by_seed, points = pair(runs, frame, len(set(args.models)))
+        if points.empty:
+            print(f"{embedder}: no matching evaluated runs")
+            continue
         rows = correlation_rows(points, "mean")
         for seed, seed_points in by_seed.groupby("seed"):
             rows += correlation_rows(seed_points, str(seed))
@@ -302,12 +307,18 @@ def main():
         missing = [metric for metric in METRICS if metric not in frame]
         print(f"{embedder}: {points['abbr'].nunique()} groups"
               + (f"; not scored, left out: {' '.join(missing)}" if missing else ""))
+        if "Average" not in set(points["model"]):
+            print(f"{embedder}: no group and seed has every model, skipping average plots")
+            continue
+        averaged.append(embedder)
         title = (f"Training-data diversity vs. harmful score, average of {runs['model'].nunique()} "
                  f"models ({embedder_label(embedder)} embeddings; points: means over seeds "
                  f"{', '.join(map(str, sorted(frame['seed'].unique())))})")
         plot_scatter(points, table, textwrap.fill(title, 120),
                      output_dir / f"diversity_vs_harmful_{embedder}.png")
 
+    if not tables:
+        parser.error("No evaluated runs match a diversity sample by group and seed")
     table = pd.concat(tables, ignore_index=True)
     table = table[["embedder", "model", "metric", "method", "seed", "n_groups", "coefficient",
                    "p_value"]]
@@ -318,9 +329,10 @@ def main():
                .pivot_table(index="metric", columns=["embedder", "method"], values="coefficient"))
     print("Average model, seed-mean points (negative: more diverse, less harmful):")
     print(summary.reindex([m for m in METRICS if m in summary.index]).round(3).to_string())
-    plot_seed_bars(table, list(diversity), "Training-data diversity vs. harmful score (average "
-                   "model). Negative = more diverse, less harmful.",
-                   output_dir / "correlations.png")
+    if averaged:
+        plot_seed_bars(table, averaged, "Training-data diversity vs. harmful score (average "
+                       "model). Negative = more diverse, less harmful.",
+                       output_dir / "correlations.png")
     print(f"Saved {args.results_dir / 'correlations.csv'} and {output_dir / 'points.csv'}")
 
 if __name__ == "__main__":

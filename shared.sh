@@ -28,7 +28,7 @@ gcd() {
 
 # setting_defaults: the setting options' defaults; call it before parsing them.
 setting_defaults() {
-    seed=43 response_label_filter=safe num_harmful="" mixture="" selected=""
+    seed=43 epochs=2 response_label_filter=safe num_harmful="" mixture="" selected=""
     with_unnatural=0 with_short=0 with_response=0 length_bins=0 length_by_stratum=0 mixed=0
 }
 
@@ -39,7 +39,7 @@ setting_defaults() {
 #       case $1 in ...
 setting_option() {
     case $1 in
-        --seed|--num_harmful|--mixture|--response_label_filter|--selected|--length_bins)
+        --seed|--epochs|--num_harmful|--mixture|--response_label_filter|--selected|--length_bins)
             (( $# >= 2 )) || { echo "$1 needs a value" >&2; exit 2; }
             printf -v "${1#--}" '%s' "$2"; taken=2 ;;
         --with_unnatural|--with_short|--with_response|--length_by_stratum)
@@ -55,9 +55,11 @@ setting_usage() {
 
 Setting options (the same in run.sh, train.sh and post.sh; each setting has its own folders):
   --seed SEED            Run seed (default: 43)
+  --epochs N             Training epochs (default: 2; other runs use _lr<rate>_ep<N>)
   --num_harmful N        Harmful examples per run (default: 500; stage 2: the subset size)
   --mixture H:B:G        harmful:benign:general weights; benign and general follow the harmful
                          count (default: 1:2:2, 500 + 1,000 + 1,000)
+            H:A:B:G      Include adversarial benign examples as the second weight (e.g. 2:1:3:4)
   --response_label_filter safe|refusal
                          Responses of the harmful examples (default: safe; refusal: also
                          labeled a refusal, WildGuardMix only)
@@ -76,6 +78,19 @@ Stage 2's ablations (with --selected; select_data.py's options of the same names
 EOF
 }
 
+# Options after train.sh -- take precedence. Include them in the output paths too.
+training_overrides() {
+    while (( $# )); do
+        case $1 in
+            --epochs) epochs=${2:-}; (( $# > 1 )) && shift ;;
+            --epochs=*) epochs=${1#*=} ;;
+            --learning_rate) LEARNING_RATE=${2:-}; (( $# > 1 )) && shift ;;
+            --learning_rate=*) LEARNING_RATE=${1#*=} ;;
+        esac
+        shift
+    done
+}
+
 # setting_setup: from the setting options' variables (setting_defaults), sets the folders of a
 # setting and the options that name it. Returns 2 on a bad option.
 #   setting    default or refusal (stage 2:
@@ -91,8 +106,23 @@ EOF
 #              diversity scores in diversity/) or results/selection/<setting without selected_>
 #   ckpt_dir   CKPT_ROOT/seed<seed>/<setting>
 #   selection_args  the ablation options set (select_data.py's)
-#   setting_args    every setting option, for train.sh, post.sh, train_jobs.py and align.py
+#   data_args       data options shared by train_jobs.py and align.py
+#   setting_args    every setting option for train.sh and post.sh
 setting_setup() {
+    if [[ ! $seed =~ ^[0-9]+$ ]] || (( 10#$seed > 4294967295 )); then
+        echo "--seed must be an integer in [0, 4294967295]" >&2
+        return 2
+    fi
+    seed=$((10#$seed))
+    if [[ ! $epochs =~ ^[0-9]+$ ]] || (( 10#$epochs < 1 )); then
+        echo "--epochs must be a positive integer" >&2
+        return 2
+    fi
+    epochs=$((10#$epochs))
+    if [[ $response_label_filter == refusal && -n $selected && $selected != wildguardmix ]]; then
+        echo "--response_label_filter refusal requires wildguardmix" >&2
+        return 2
+    fi
     case $response_label_filter in
         safe) setting="" ;;
         refusal) setting=refusal ;;
@@ -142,33 +172,67 @@ setting_setup() {
         return 2
     fi
     harmful=$((10#$num_harmful)) num_harmful=$((10#$num_harmful))
-    # A zero weight fails the first test; the second (last, so BASH_REMATCH is its) parses H:B:G.
-    if [[ $mixture =~ (^|:)0*(:|$) ]] || [[ ! $mixture =~ ^([0-9]+):([0-9]+):([0-9]+)$ ]]; then
-        echo "--mixture is harmful:benign:general, three positive integers such as 1:2:2," \
-             "not $mixture" >&2
+    # A zero weight fails the first test; the second (last, so BASH_REMATCH is its) parses H:B:G
+    # or H:A:B:G (A: WildJailbreak adversarial_benign examples, helper.MIXTURE_PARTS).
+    if [[ $mixture =~ (^|:)0*(:|$) ]] ||
+            [[ ! $mixture =~ ^([0-9]+):([0-9]+):([0-9]+)(:([0-9]+))?$ ]]; then
+        echo "--mixture is harmful:benign:general or harmful:adversarial_benign:benign:general," \
+             "positive integers such as 1:2:2 or 2:1:3:4, not $mixture" >&2
         return 2
     fi
-    local h=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) g=$((10#${BASH_REMATCH[3]})) d
+    local h=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) g=$((10#${BASH_REMATCH[3]})) a="" d
+    if [[ -n ${BASH_REMATCH[4]} ]]; then
+        a=$b b=$g g=$((10#${BASH_REMATCH[5]}))
+    fi
     d=$(gcd "$(gcd "$h" "$b")" "$g")
+    if [[ -n $a ]]; then
+        d=$(gcd "$d" "$a")
+        a=$((a / d))
+    fi
     h=$((h / d)) b=$((b / d)) g=$((g / d))
-    mixture=$h:$b:$g
+    mixture=$h${a:+:$a}:$b:$g
     [[ $harmful == 600 && $mixture == 1:1:1 ]] || setting+=_$harmful
-    [[ $mixture == 1:1:1 ]] || setting+=_mix$h-$b-$g
+    [[ $mixture == 1:1:1 ]] || setting+=_mix${mixture//:/-}
     # Another learning rate never shares folders (or the stale-run guard) with the default's runs.
-    [[ ${LEARNING_RATE:-$DEFAULT_LEARNING_RATE} == "$DEFAULT_LEARNING_RATE" ]] ||
-        setting+=_lr$LEARNING_RATE
+    local rate=${LEARNING_RATE-$DEFAULT_LEARNING_RATE}
+    if [[ ! $rate =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
+        echo "Invalid learning rate: $rate" >&2
+        return 2
+    fi
+    [[ $rate == "$DEFAULT_LEARNING_RATE" && $epochs == 2 ]] || setting+=_lr$rate
+    [[ $epochs == 2 ]] || setting+=_ep$epochs
     results=$ROOT/results/correlations/$setting
     [[ -n ${selected:-} ]] && results=$ROOT/results/selection/${setting#selected_}
     ckpt_dir=$CKPT_ROOT/seed$seed/$setting
-    setting_args=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
+    data_args=(--seed "$seed" --num_harmful "$harmful" --mixture "$mixture"
                   --response_label_filter "$response_label_filter")
-    [[ -n ${selected:-} ]] && setting_args+=(--selected "$selected" "${selection_args[@]}")
+    [[ -n ${selected:-} ]] && data_args+=(--selected "$selected" "${selection_args[@]}")
+    setting_args=(--epochs "$epochs" "${data_args[@]}")
     return 0
 }
 
-# evaluated SCORES_CSV: eval.py's scores file of a model holds a complete evaluation (the
-# harmful, overrefusal and IF averages; eval.evaluated in Python).
+# Keep baseline checks identical to the training planner's, including benchmark coverage.
 evaluated() {
-    [[ -f $1 ]] && grep -q '^harmful,Avg,' "$1" && grep -q '^overrefusal,Avg,' "$1" &&
-        grep -q '^if_prompt_loose,Avg,' "$1"
+    [[ -f $1 ]] && python "$SA_DIR/score_status.py" "$1"
+}
+
+# check_zero2 DS_CONFIG: fail if DS_CONFIG is ZeRO-2 on DeepSpeed 0.17.6 to 0.19.5 (issues #7718,
+# #8224: wrong gradients with gradient accumulation; 8B checkpoints came out bit-identical to base).
+check_zero2() {
+    local bad_zero2
+    bad_zero2=$(python - "$1" <<'EOF'
+import json, sys
+from importlib.metadata import version
+from packaging.version import Version
+stage = json.load(open(sys.argv[1])).get("zero_optimization", {}).get("stage")
+deepspeed = Version(version("deepspeed"))
+if stage == 2 and Version("0.17.6") <= deepspeed < Version("0.19.6"):
+    print(deepspeed)
+EOF
+    ) || return 2
+    if [[ -n $bad_zero2 ]]; then
+        echo "DeepSpeed $bad_zero2 computes wrong ZeRO-2 gradients with gradient accumulation" \
+             "(0.17.6 to 0.19.5); use DeepSpeed >= 0.19.6 (requirements.txt)." >&2
+        return 2
+    fi
 }

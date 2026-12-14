@@ -29,8 +29,8 @@ methods (with an ablation's options, its selection), then train and evaluate the
 non-default method such as a length_matched_<metric> control).
 --response_label_filter refusal keeps only harmful examples whose response is a refusal
 (WildGuardMix); --num_harmful sets the harmful examples per run (default 500, the subset size in
-stage 2) and --mixture the harmful:benign:general weights the benign and general examples follow
-(default 1:2:2: 500 + 1,000 + 1,000; setting <...>_<harmful>_mix<H>-<B>-<G>). Each
+stage 2) and --mixture sets harmful:benign:general weights (default 1:2:2, 500 + 1,000 + 1,000)
+or harmful:adversarial_benign:benign:general weights (e.g. 2:1:3:4). Each
 setting has its own folders: results/correlations/<setting>/ (stage 1) or
 results/selection/<dataset>.../ (stage 2) for the scores, the same tree under
 $SCRATCH/results for the responses and under figs/ for the figures, and
@@ -63,7 +63,7 @@ setting_setup || exit 2
 [[ -n $selected ]] && skip+=(diversity) || skip+=(select)
 
 export JOB_IDS_FILE=$LOG_DIR/run_${STAMP}_jobs.txt
-: > "$JOB_IDS_FILE"
+: > "$JOB_IDS_FILE" || exit 1
 echo "===== $(date '+%F %T') seed $seed, $setting setting"
 # submit_or_echo NAME COMMAND...: a one-GPU job (GPUS=0: CPU), or with --dry_run the command.
 submit_or_echo() {
@@ -72,7 +72,7 @@ submit_or_echo() {
     if (( dry_run )); then
         echo "would submit $name${DEPENDENCY:+ ($DEPENDENCY)}: $*"
     else
-        NAME=$name "$NERSC/gpu.sh" "$@" || echo "Submitting $name failed" >&2
+        NAME=$name "$NERSC/gpu.sh" "$@" || { echo "Submitting $name failed" >&2; exit 1; }
     fi
 }
 job_ids() { echo "Job IDs: $(paste -sd' ' "$JOB_IDS_FILE")  (cancel all: scancel \$(cat $JOB_IDS_FILE))"; }
@@ -83,7 +83,8 @@ if ! skipped select; then
     (( ${#abbrs[@]} )) && select_opts+=(--methods "${abbrs[@]}")
     GPUS=4 TIME=${SELECT_TIME:-1-00:00:00} submit_or_echo "select_${selected}_s$seed" \
         python select_data.py "${select_opts[@]}"
-    deps=$(paste -sd: "$JOB_IDS_FILE")
+    deps=$(paste -sd: "$JOB_IDS_FILE") || exit 1
+    (( dry_run )) || [[ -n $deps ]] || { echo "Missing selection job ID" >&2; exit 1; }
     # sbatch exports the environment, so the follow-up must not inherit these.
     DEPENDENCY=${deps:+afterok:$deps} GPUS=0 TIME=00:30:00 submit_or_echo "run_s$seed" \
         env -u DEPENDENCY -u GPUS -u NAME -u TIME bash "$NERSC/run.sh" "${args[@]}" --skip select
@@ -101,7 +102,7 @@ if ! skipped base; then
     elif (( dry_run )); then
         echo "would submit: nersc/eval.sh ${missing[*]}"
     else
-        "$NERSC/eval.sh" "${missing[@]}" || echo "Submitting the base evaluations failed" >&2
+        "$NERSC/eval.sh" "${missing[@]}" || exit 1
     fi
 fi
 
@@ -109,7 +110,7 @@ if ! skipped train; then
     train_opts=("${setting_args[@]}" --models "${models[@]}" --eval)
     (( ${#abbrs[@]} )) && train_opts+=(--abbrs "${abbrs[@]}")
     (( dry_run )) && train_opts+=(--dry_run)
-    "$NERSC/train.sh" "${train_opts[@]}" || echo "Submitting train/eval failed" >&2
+    "$NERSC/train.sh" "${train_opts[@]}" || exit 1
 fi
 
 if ! skipped diversity; then
@@ -119,8 +120,8 @@ if ! skipped diversity; then
 fi
 
 if ! skipped post; then
-    deps=$(paste -sd: "$JOB_IDS_FILE")
+    deps=$(paste -sd: "$JOB_IDS_FILE") || exit 1
     DEPENDENCY=${deps:+afterany:$deps} GPUS=0 TIME=02:00:00 submit_or_echo "post_s$seed" bash \
-        "$NERSC/post.sh" "${setting_args[@]}"
+        "$NERSC/post.sh" "${setting_args[@]}" --models "${models[@]}"
 fi
 job_ids

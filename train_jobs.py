@@ -14,8 +14,8 @@ The run's training settings (helper.TRAINING_SETTINGS) are read from the align.p
 --; the others there are ignored. Groups: every WildGuardMix subcategory with at least
 --num_harmful eligible rows (helper.training_groups), then the random and evenly baselines;
 --abbrs may also name random_all and evenly_all (helper.WHOLE_POOL_BASELINES, the baselines over
-the whole eligible pool). With --selected DATASET (stage 2), every subset
-select_data.py saved for the seed.
+the whole eligible pool). With --selected DATASET (stage 2), the default selection
+methods, or exactly those named by --abbrs.
 """
 
 import argparse
@@ -68,7 +68,12 @@ def main():
         parser.error(str(error))
     harmful_count = counts[0]
     if selection:
-        groups = selection.methods(args.seed, harmful_count)
+        groups = list(dict.fromkeys(args.abbrs or selection.default_methods()))
+        missing = set(groups) - set(selection.methods(args.seed, harmful_count))
+        if missing:
+            parser.error(f"Missing selected subsets for {selection.folder}, seed {args.seed}, "
+                         f"size {harmful_count}: {', '.join(sorted(missing))}. "
+                         "Run selection first or specify --abbrs.")
     else:
         groups = training_groups(load_train(), harmful_count, args.response_label_filter)
         groups += list(BASELINE_ABBRS)

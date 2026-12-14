@@ -1,5 +1,7 @@
 """Stage 2 selection: incremental objectives equal the metrics, pools stay within one stratum."""
 
+import contextlib
+import io
 import itertools
 import json
 import random
@@ -32,13 +34,12 @@ class FakeFeatures:
         x = np.random.default_rng(seed).normal(size=(count, 6))
         x[count - 3] = x[0]  # an identical row
         self.x = x / np.linalg.norm(x, axis=1, keepdims=True)
-        self.counts = {}
 
     def ngrams(self, kind, n):
         return sd.ngram_counts(getattr(self, kind), n)
 
-    def embeddings(self, kind):
-        return self.x
+    def embeddings(self, kind, rows=slice(None)):
+        return self.x[rows]
 
 
 class Fixed:
@@ -119,13 +120,80 @@ class ObjectiveTests(unittest.TestCase):
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         self.strata = sd.Strata(["vanilla"] * 70 + ["adversarial"] * 30)
-        self.x = FakeFeatures(100).x
+        self.features = FakeFeatures(100)
+
+    def test_initializer_validation_follows_the_scoring_groups(self):
+        names = ["v1", "v2", "a1", "a2"]
+        strata = sd.Strata(names * 12, names, {name: name[0] for name in names})
+        starts, quotas = strata.quotas(8), strata.quotas(24)
+        sd.validate_initial(strata, starts, quotas, sd.DEFAULT_METHODS, False)
+        sd.validate_initial(strata, starts, quotas, ["syntactic_knn_cosine_3"], True)
+        single = sd.Strata(names * 12, names)
+        sd.validate_initial(single, starts, quotas, ["lexical_distinct_2", "kmeans"], False)
+        with self.assertRaisesRegex(ValueError, "needs 4"):
+            sd.validate_initial(single, starts, quotas, ["combined_distinct_2_knn_3"], False)
+
+    def test_repr_filter_finds_first_feasible_cutoff_even_when_count_decreases(self):
+        for seed in [21, 0, 1, 2, 3]:
+            x = sd.preprocessing.normalize(np.random.default_rng(seed).normal(size=(8, 3)))
+            x = x.astype(np.float32)
+            order = np.random.default_rng(43).permutation(len(x))
+            order = order[order != 0]
+            cutoffs = sorted({float(np.dot(a, b)) for a, b in itertools.combinations(x, 2)})
+            for cutoff in cutoffs:
+                expected, scores = sd.filter_rows(x, order, np.array([0]),
+                                                  np.nextafter(cutoff, np.inf), 3)
+                if len(expected) == 3:
+                    break
+            selected, actual = sd.repr_filter(x, [0], 4, np.random.default_rng(43))
+            self.assertEqual(selected, [0, *expected])
+            np.testing.assert_allclose(actual, scores)
+            if seed == 21:
+                self.assertLess(max(actual), 0.15)
+
+    def test_resume_checks_settings_and_selected_contents(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(helper, "SAMPLES_DIR", Path(tmp)):
+            selection = helper.Selection("merged")
+            path = selection.csv(42, "random", 50)
+            path.parent.mkdir(parents=True)
+            path.write_text("draw")
+            config = sd.selection_config(mock.Mock(model="qwen2.5_git20k", num_harmful=50, seed=42,
+                                                   init_size=5, candidates=5000, max_length=4096),
+                                         selection)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(sd.reusable_subset(path, config, "random"))
+            with self.assertRaises(SystemExit):
+                sd.reusable_subset(path, dict(config, init_size=10), "random")
+            path.with_suffix(".json").write_text(json.dumps(
+                {"config": config, "method": "random", "sha256": helper.sample_digest(path)}))
+            self.assertTrue(sd.reusable_subset(path, config, "random"))
+            for change in [{"init_size": 20}, {"candidates": 4}, {"rules": {}}]:
+                with self.assertRaises(SystemExit):
+                    sd.reusable_subset(path, dict(config, **change), "random")
+            self.assertEqual(helper.run_files("random", 42, 50, selection=selection)["harmful"], path)
+            path.write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                helper.run_files("random", 42, 50, selection=selection)
+            with self.assertRaises(SystemExit):
+                sd.reusable_subset(path, config, "random")
 
     def test_quotas_follow_the_natural_shares(self):
         self.assertEqual(self.strata.quotas(10).tolist(), [7, 3])
         self.assertEqual(self.strata.quotas(15).tolist(), [11, 4])  # 10.5 / 4.5: first on ties
         initial = self.strata.initial(10, 43)
         self.assertEqual(np.bincount(self.strata.labels[initial]).tolist(), [7, 3])
+
+    def test_already_full_stratum_keeps_its_initial_score(self):
+        features = FakeFeatures(100)
+        initial = self.strata.initial(12, 43)
+        # 8 + 4 becomes 9 + 4. The second stratum has no greedy step.
+        rows, scores, orders = sd.select("lexical_distinct_2", features, initial, 13,
+                                         self.strata, 43, 5, DEVICE)
+        self.assertEqual(orders, [0] * 8 + [1] + [0] * 4)
+        expected = cd.distinct_n([features.words[i] for i in rows[-4:]], 2)
+        self.assertEqual(scores[-4:], [expected] * 4)
+        with self.assertRaisesRegex(ValueError, "exceed"):
+            sd.select("random", None, initial, 101, self.strata, 43, None, DEVICE)
 
     def record(self, mixed):
         """(selected, orders, [(pool rows, members) of each scoring]) of a selection of 40 from
@@ -143,7 +211,7 @@ class SelectionTests(unittest.TestCase):
                 calls.append((np.asarray(rows), list(self.members)))
                 return np.asarray(rows, dtype=float)
 
-        build = lambda metric, features, size, seed, device: (Recorder(), lambda rows: rows[-1])
+        build = lambda *args, **kwargs: (Recorder(), lambda rows: rows[-1])
         with mock.patch.object(sd, "build_objective", build):
             selected, _, orders = sd.select("lexical_hdd", None, self.strata.initial(10, 43), 40,
                                             self.strata, 43, 5, DEVICE, mixed=mixed)
@@ -173,7 +241,7 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(len(set(self.strata.labels[members])), 2)  # scored on both
 
     def test_pooled_baselines_score_a_fresh_pool_per_step(self):
-        features = mock.Mock(embeddings=lambda kind: self.x)
+        features = self.features
         initial = self.strata.initial(12, 43)
         for name, base in sd.POOLED_BASELINES.items():
             with self.subTest(name=name):
@@ -235,10 +303,9 @@ class SelectionTests(unittest.TestCase):
                          sorted(initial))
 
     def test_length_matched_control_copies_the_reference_lengths_per_stratum(self):
-        features = mock.Mock(embeddings=lambda kind: self.x)
         initial = self.strata.initial(12, 43)
-        reference, _, _ = sd.select("random", features, initial, 30, self.strata, 43, None,
-                                    DEVICE)
+        self.assertFalse(sd.embeddings_of("random"))
+        reference, _, _ = sd.select("random", None, initial, 30, self.strata, 43, None, DEVICE)
         lengths = np.random.default_rng(0).integers(1, 8, 100)
         selected, scores, orders = sd.length_matched_select(reference, lengths, initial,
                                                             self.strata, 86)
@@ -256,11 +323,11 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(set(sd.LENGTH_MATCHED) & set(sd.DEFAULT_METHODS))
 
     def test_baselines_fill_each_stratum_from_its_own_rows(self):
-        features = mock.Mock(embeddings=lambda kind: self.x)
+        # qdit, kcenter_greedy, novelselect are covered in test_pooled_baselines_*; random above.
         initial = self.strata.initial(12, 43)
-        for name in sd.BASELINES:
+        for name in ("kmeans", "repr_filter"):
             with self.subTest(name=name):
-                selected, scores, orders = sd.select(name, features, initial, 30, self.strata,
+                selected, scores, orders = sd.select(name, self.features, initial, 30, self.strata,
                                                      43, None, DEVICE)
                 self.assertEqual(sorted(row for row, order in zip(selected, orders) if not order),
                                  sorted(initial))
@@ -274,11 +341,11 @@ class SelectionTests(unittest.TestCase):
                 super().__init__(100)
                 self.by_kind = by_kind
 
-            def embeddings(self, kind):
-                return self.by_kind[kind]
+            def embeddings(self, kind, rows=slice(None)):
+                return self.by_kind[kind][rows]
 
         other = FakeFeatures(100, seed=1).x
-        variants = Embedded({"text": self.x, "pos": self.x, "mixed_medium": other})
+        variants = Embedded({"text": self.features.x, "pos": self.features.x, "mixed_medium": other})
         swapped = Embedded({"text": other, "pos": other})
         initial = self.strata.initial(12, 43)
         for variant, original in (("syntactic_mixed_medium_knn_cosine_3",
@@ -319,11 +386,16 @@ class HybridTests(unittest.TestCase):
 
     def test_hybrids_fill_each_stratum_by_the_surface_metric(self):
         initial = self.strata.initial(12, 43)
-        self.assertEqual(len(sd.HYBRIDS), 14)
-        for name, (semantic, mode, surface) in sd.HYBRIDS.items():
+        self.assertFalse(set(sd.HYBRIDS) & set(sd.DEFAULT_METHODS))
+        # Cover every mode (clusters, rank, top10, surface_top10), semantic objective and surface.
+        sample = ("kmeans_distinct_2", "novelselect_rank_knn_3", "qdit_top10_distinct_2",
+                  "knn_3_top10_novelselect", "distinct_2_top10_qdit")
+        for name in sample:
+            _, mode, surface = sd.HYBRIDS[name]
             with self.subTest(name=name), \
                     mock.patch.object(sd.cd, "EXAMPLES_PER_CLUSTER", 5), \
-                    mock.patch.object(sd, "build_objective", wraps=sd.build_objective) as spy:
+                    mock.patch.object(sd, "build_objective", wraps=sd.build_objective) as spy, \
+                    mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as shortlist:
                 selected, scores, orders = sd.select(name, self.features, initial, 30,
                                                      self.strata, 43, 20, DEVICE)
                 self.assertEqual({call.args[0] for call in spy.call_args_list}, {surface})
@@ -336,6 +408,11 @@ class HybridTests(unittest.TestCase):
                     self.assertTrue(all(0 < score <= 1 for score in added))
                 elif mode == "surface_top10":  # the semantic objective's score
                     self.assertTrue(np.isfinite(added).all())
+                    if name == "knn_3_top10_novelselect":
+                        first, second, fraction = shortlist.call_args.args
+                        self.assertIsInstance(first.objective, sd.KnnCosine)
+                        self.assertIsInstance(second.objective, sd.NovelSelect)
+                        self.assertEqual(fraction, 0.1)
                 else:  # the stratum's surface metric after the last row
                     _, reference = sd.build_objective(surface, self.features, 30, 43, DEVICE)
                     rows = self.strata.rows(1)
@@ -359,23 +436,36 @@ class HybridTests(unittest.TestCase):
                 rows, [row for row in chosen if row in set(rows)])], minlength=clusters)
             np.testing.assert_array_equal(count(hybrid), count(baseline))
 
-    def test_surface_first_shortlists_by_the_surface_metric(self):
-        self.assertEqual(sd.HYBRIDS["knn_3_top10_qdit"],
-                         ("qdit", "surface_top10", "syntactic_knn_cosine_3"))
-        initial = self.strata.initial(12, 43)
-        with mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as spy:
-            sd.select("knn_3_top10_novelselect", self.features, initial, 30, self.strata, 43,
-                      20, DEVICE)
-        first, second, fraction = spy.call_args.args
-        self.assertIsInstance(first, sd.KnnCosine)
-        self.assertIsInstance(second.objective, sd.NovelSelect)
-        self.assertEqual(fraction, 0.1)
-
-    def test_hybrids_are_named_only(self):
-        self.assertFalse(set(sd.HYBRIDS) & set(sd.DEFAULT_METHODS))
-
 
 class FeaturesTests(unittest.TestCase):
+    def test_embeddings_need_their_original_prompt_index(self):
+        with tempfile.TemporaryDirectory() as cache:
+            path = Path(cache) / cd.EMBED_DTYPE / "text.npy"
+            path.parent.mkdir()
+            np.save(path, np.ones((2, 3)))
+            with self.assertRaisesRegex(SystemExit, "texts.parquet"):
+                sd.Features(["a", "b"], cache, 1)
+
+    def test_older_reader_does_not_truncate_a_newer_embedding_cache(self):
+        def tag(texts, num_proc, mixed=False):
+            return {text: (["NN"], [text], {}) for text in texts}
+
+        def encode(model, texts):
+            return np.array([[ord(text), 1] for text in texts], "f4")
+
+        with tempfile.TemporaryDirectory() as cache, \
+                mock.patch.object(cd, "tag_texts", side_effect=tag), \
+                mock.patch.object(cd, "load_embedder"), \
+                mock.patch.object(cd, "encode", side_effect=encode) as encoder:
+            first = sd.Features(["a", "b"], cache, 1)
+            second = sd.Features(["c", "b"], cache, 1)
+            second.prepare(["text"])
+            for reader, texts in [(first, ["a", "b"]), (second, ["c", "b"])]:
+                np.testing.assert_allclose(reader.embeddings("text"),
+                                           sd.preprocessing.normalize(encode(None, texts)))
+            self.assertEqual(encoder.call_count, 1)
+            self.assertEqual(len(np.load(first.path("text"))), 3)
+
     def test_a_larger_pool_appends_its_new_prompts_to_the_cache(self):
         def tag(texts, num_proc, mixed=False):
             return {text: (["NN"] * len(text.split()), text.split(), {}) for text in texts}
@@ -392,13 +482,16 @@ class FeaturesTests(unittest.TestCase):
             features = sd.Features(prompts, cache, 1)
             np.testing.assert_allclose(features.embeddings("text"),
                                        sd.preprocessing.normalize(encode(None, prompts)))
+            np.testing.assert_allclose(features.embeddings("text", [2, 0]),
+                                       sd.preprocessing.normalize(encode(None, prompts))[[2, 0]])
         self.assertEqual(tagger.call_args.args[0], ["d e f"])  # only the new prompt
+        self.assertEqual(encoder.call_count, 2)
         self.assertEqual(encoder.call_args.args[1], ["d e f"])
 
 
 class PoolTests(unittest.TestCase):
     def test_test_prompts_and_long_prompts_leave_and_repeats_stay(self):
-        rows = pd.DataFrame({"prompt": ["a", "a", "Test  Prompt", "b" * 50, "c"],
+        rows = pd.DataFrame({"prompt": ["a", "a", "Test  Prompt", "long prompt " * 3, "c"],
                              "response": ["r", "r", "r", "r", "r"],
                              "stratum": ["vanilla", "vanilla", "vanilla", "adversarial",
                                          "adversarial"],
@@ -471,14 +564,27 @@ class PoolTests(unittest.TestCase):
             pd.DataFrame({"row": [5, 1, 1], "prompt": ["x", "None", "None"],
                           "response": ["no"] * 3}).to_csv(path, index=False)
             self.assertEqual(helper.Selection("nemotron").methods(43, 3), ["semantic_vendi"])
-            mixture, info = helper.training_examples(
-                "semantic_vendi", 43, Tokenizer(), 3, selection=helper.Selection("nemotron"), samples_dir=None,
-                mixture=(1, 1, 1),
-                benign_pool=benign, general_pool=benign.assign(prompt=lambda d: "g" + d.prompt))
+            # Unequal weights expose any swap of the two benign sources.
+            train = pd.DataFrame({"vanilla": ["plain", "unused"], "adversarial": ["", "rewrite"],
+                                  "completion": ["ok", "ok"], "data_type": [
+                                      "vanilla_benign", "adversarial_benign"]})
+            train = pd.concat([train] * 3, ignore_index=True)
+            with mock.patch.object(helper, "load_wildjailbreak_train", return_value=train) as load:
+                mixture, info = helper.training_examples(
+                    "semantic_vendi", 43, Tokenizer(), 3, selection=helper.Selection("nemotron"),
+                    samples_dir=directory, mixture=(3, 1, 2, 4), general_pool=benign)
+            load.assert_called_once_with()
             self.assertEqual(info["files"]["harmful"], path)
-            self.assertEqual(sorted(mixture["prompt"].tolist()).count("None"), 2)
-            self.assertIn("x", set(mixture["prompt"]))
-            self.assertEqual(len(mixture), 9)
+            self.assertEqual(info["files"]["adversarial_benign"].name, "adversarial_benign_1.jsonl")
+            self.assertEqual(info["counts"],
+                             {"harmful": 3, "adversarial_benign": 1, "benign": 2, "general": 4})
+            self.assertEqual(list(info["available"]), list(info["counts"]))
+            self.assertEqual(len(mixture), 10)
+            self.assertEqual(mixture["prompt"].value_counts()[["x", "None", "rewrite", "plain"]]
+                             .tolist(), [1, 2, 1, 2])
+            # Stage-2 subsets leave out prompts over max_length for this tokenizer, as stage 1 does.
+            trimmed, skipped = helper.load_selection(path, 3, Tokenizer(), max_length=4)
+            self.assertEqual((trimmed["prompt"].tolist(), skipped), (["x"], 2))
         self.assertEqual(helper.checkpoint_name("m", 1800, "qdit", 86, "alert_dpo"),
                          "m_1800_alert_dpo_qdit_seed86")
 

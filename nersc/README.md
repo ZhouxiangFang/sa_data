@@ -26,6 +26,38 @@ nersc/run.sh --seed 43 --dry_run                                 # a whole stage
 squeue --me; sqs; tail -f ../log/slurm/align_<job>_<task>.log
 ```
 
+For a one-epoch Stage 2 sweep on existing merged subsets, run the following from
+`~/align/sa_data`. The four default models share the same seed and 500 selected examples
+per method, plus 1,000 benign and 1,000 general examples. Each learning rate has its own
+checkpoint and results folders. Use `--dry_run` to check the plan or replace `--eval` with
+`--eval_only` to evaluate saved checkpoints without starting training.
+
+```bash
+for lr in 1e-5 5e-6 2e-6; do
+    LEARNING_RATE=$lr DELETE_CKPTS=0 nersc/train.sh \
+        --selected merged --seed 42 --num_harmful 500 --mixture 1:2:2 --epochs 1 \
+        --abbrs random syntactic_knn_cosine_3 --eval || exit 1
+done
+```
+
+To follow the same optimization trajectory across epochs, pass `--save_half_epochs` to
+`align.py` after the launcher's `--`. For example, with existing seed 42 subsets:
+
+```bash
+LEARNING_RATE=1e-5 DELETE_CKPTS=0 nersc/train.sh --selected merged --seed 42 \
+    --num_harmful 500 --mixture 2:1:1:6 --epochs 2 \
+    --abbrs random syntactic_knn_cosine_3 -- --save_half_epochs
+```
+
+This trains each model once on a single cosine schedule. Each intermediate model has its
+own setting suffix (`_at0.5`, `_at1`, `_at1.5`). The final setting keeps its usual name.
+With 2,500 examples, batch 32 and four GPUs, steps 39, 79, 118 and 158 correspond to about
+0.4992, 1, 1.4992 and 2 epochs. Each model includes its tokenizer and a `run.json` with
+the target and actual epoch, global step and checkpoint fingerprint. These are inference
+checkpoints without optimizer state. Use the matching suffix on each evaluation output
+directory. The regular `train.sh --eval` and `--eval_only` options cover the final model only.
+Use a fresh setting when intermediate snapshots already exist.
+
 Before the first job:
 - `~/align/data` (not in git) must hold RANGE's copy of the hand-copied inputs:
   `git_data_20k.csv`, `subcategory_stats.json` and `AILuminate.csv` (an eval test set). Copy

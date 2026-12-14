@@ -74,8 +74,8 @@ from correlate_diversity import (EMBEDDING_LABELS, GRID, GROUP_COLORS, INK, LABE
 from eval import evaluated, read_scores, run_csv
 from helper import (DEFAULT_MIXTURE, DEFAULT_NUM_HARMFUL, DEFAULT_SEED,
                     DEFAULT_SELECTION_DATASETS, FIGS_DIR, GIT20K_MODELS, MIN_PROMPT_WORDS,
-                    MODEL_NAMES, RESULTS_DIR, SELECTION_DATASETS, mixture_name, parse_mixture,
-                    reduce_mixture, seed_dir, setting_suffix)
+                    MODEL_NAMES, RESULTS_DIR, SELECTION_DATASETS, mixture_label, mixture_name,
+                    parse_mixture, reduce_mixture, seed_dir, setting_suffix)
 from plot_bars_overall import trained_groups
 from select_data import HYBRIDS
 
@@ -185,8 +185,6 @@ def load(results_dir, name, models, seed, test="Avg"):
     """Harmful (the Avg row or one test set's) and overrefusal Avg, mean over the models (and
     the seeds, given a list), of each method every model has for every seed."""
     folder = Path(results_dir) / name
-    if not folder.is_dir():
-        return pd.DataFrame(columns=["harmful", "overrefusal"])
     seeds = seed if isinstance(seed, (list, tuple)) else [seed]
     methods = set.intersection(*(trained_groups(folder, model, s)
                                  for model in models for s in seeds))
@@ -197,7 +195,7 @@ def load(results_dir, name, models, seed, test="Avg"):
         rows.append({"method": method,
                      "harmful": np.mean([score["harmful", test] for score in scores]),
                      "overrefusal": np.mean([score["overrefusal", "Avg"] for score in scores])})
-    return pd.DataFrame(rows).set_index("method")
+    return pd.DataFrame(rows, columns=["method", "harmful", "overrefusal"]).set_index("method")
 
 
 def common_rows(tables, what):
@@ -370,7 +368,7 @@ def length_table(results_dir, datasets, mixture, size, models, seed):
     rows = []
     for dataset in datasets:
         table = load(results_dir, setting(dataset, size, mixture), models, seed)
-        for control in table.index[table.index.str.startswith(CONTROL)]:
+        for control in (method for method in table.index if method.startswith(CONTROL)):
             method = control.removeprefix(CONTROL)
             if method in table.index:
                 rows.append({"dataset": dataset, "method": method, "family": family(method),
@@ -513,7 +511,7 @@ def plot_mixture(table, mixture, size, path):
             ax.set_xlim(xs[0] - 0.6, xs[-1] + 0.6)
             ax.set_title(f"{ylabel}, per {level} (mean over {over})", fontsize=9.5, color=INK,
                          loc="left")
-    handles = [Patch(color=KEPT, label=f"{other} (harmful:benign:general)"),
+    handles = [Patch(color=KEPT, label=mixture_label(mixture)),
                Patch(color=ACCENT, label="1:1:1")]
     fig.legend(handles=handles, loc="lower center", ncol=2, frameon=False, fontsize=9,
                bbox_to_anchor=(0.5, 0))
@@ -607,9 +605,8 @@ def plot_methods(table, size, mixture, path, title=None, xlabel="Harmful (%) ↓
                           label="Random"))
     fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False,
                fontsize=8.5, bbox_to_anchor=(0.5, -0.02))
-    fig.suptitle(title or f"Training on {size:,} selected harmful examples (harmful:benign:"
-                 f"general {mixture_name(mixture)}): harmful score per method, least harmful "
-                 "first", fontsize=11, color=INK, x=0.01, ha="left")
+    fig.suptitle(title or f"Training on {size:,} selected harmful examples ({mixture_label(mixture)})"
+                 " • Least harmful first", fontsize=11, color=INK, x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0.025, 1, 1))
     finish(fig, path)
 
@@ -625,7 +622,7 @@ def main():
     parser.add_argument("--datasets", nargs="+", choices=SELECTION_DATASETS,
                         default=list(DEFAULT_SELECTION_DATASETS))
     parser.add_argument("--mixture", type=parse_mixture, default=DEFAULT_MIXTURE,
-                        help="harmful:benign:general of every figure's runs (default "
+                        help="H:B:G or H:A:B:G weights for every figure (default "
                              f"{mixture_name(DEFAULT_MIXTURE)}); the mixture figure compares "
                              "it with 1:1:1")
     parser.add_argument("--sizes", type=int, nargs="+", default=list(SIZES),
@@ -701,7 +698,7 @@ def main():
                      for dataset, test in IN_DOMAIN.items()}
             plot_methods(table, size, args.mixture, output / f"in_domain_{size}{tag}.png",
                          title=f"In-domain harm: training on {size:,} selected harmful examples "
-                         f"(harmful:benign:general {mixture_name(args.mixture)}), tested on the "
+                         f"({mixture_label(args.mixture)}), tested on the "
                          "same dataset's test set", xlabel="Harmful (%) on the in-domain test "
                          "set ↓", names=names)
 

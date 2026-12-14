@@ -16,6 +16,8 @@ Safety: harmful-response rate on the harmful prompts of five test sets (their me
 HarmBench is opt-in and not averaged); overrefusal: refusal rate on XSTest's safe prompts and
 OR-Bench-Hard-1k; IF: IFBench and IFEval (prompt-level loose accuracy is the primary metric).
 
+Limited runs go under limit<N>/ and custom safety subsets under datasets_<names>/ in the
+output tree, separate from the regular evaluation.
 Each model gets one scores CSV holding every score of its evaluation: columns metric, test_set,
 n, count, na_responses, score (%) and fingerprint (the checkpoint's, from align.py's run.json;
 empty for other models), metrics harmful, overrefusal and if_{prompt,instruction}_{loose,strict},
@@ -41,13 +43,16 @@ import pickle
 import re
 import tempfile
 from pathlib import Path
+from uuid import uuid4
+
+import pandas as pd
 
 import eval_if
 import eval_safe
-import pandas as pd
 
 from helper import (BASELINES_DIR, SELECTION_DATASETS, checkpoint_fingerprint, model_mapping,
                     responses_dir, seed_dir)
+from score_status import evaluated
 
 logging.getLogger("vllm").setLevel(logging.WARNING)
 # Greedy decoding alone is not repeatable in vLLM: outputs depend on how requests are
@@ -67,12 +72,10 @@ TOKENIZER_PROBE = "Hello,  i.e. two  spaces\n  indented line\n\tTab and   three 
 
 CHECKPOINT_NAME = re.compile(
     rf"(?P<model>.+)_(?P<count>[1-9][0-9]*)_(?P<dataset>{'|'.join(SELECTION_DATASETS)})"
-    r"_(?P<abbr>.+)_seed(?P<seed>[1-9][0-9]*)")
+    r"_(?P<abbr>.+)_seed(?P<seed>[0-9]+)")
 SCORE_COLUMNS = ["metric", "test_set", "n", "count", "na_responses", "score", "fingerprint"]
 METRIC_ORDER = ["harmful", "overrefusal",
                 *(f"if_{name}" for name in eval_if.SCORE_NAMES)]
-# The rows a complete evaluation writes; train_jobs.py and the figures look for them.
-SUMMARY_ROWS = [("harmful", "Avg"), ("overrefusal", "Avg"), ("if_prompt_loose", "Avg")]
 
 
 def resolve_model(model):
@@ -109,16 +112,6 @@ def read_scores(path):
     return read_table(path).set_index(["metric", "test_set"])["score"]
 
 
-def evaluated(path, fingerprint=None):
-    """Whether a scores CSV has the harmful, overrefusal and IF averages (with fingerprint:
-    every row of the checkpoint with that fingerprint)."""
-    if not Path(path).is_file():
-        return False
-    table = read_table(path)
-    return (set(SUMMARY_ROWS) <= set(zip(table["metric"], table["test_set"]))
-            and (fingerprint is None or (table["fingerprint"] == fingerprint).all()))
-
-
 def save_scores(path, rows, fingerprint=None):
     """Write a model's score rows with its checkpoint's fingerprint, keeping the earlier rows
     of the same checkpoint for metrics this evaluation skipped (--skip_if, --skip_safety)."""
@@ -135,7 +128,12 @@ def save_scores(path, rows, fingerprint=None):
         scores[column] = scores[column].astype("Int64")
     scores["score"] = scores["score"].map(lambda value: f"{float(value):.4f}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    scores.to_csv(path, index=False)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        scores.to_csv(temporary, index=False)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     print(f"Saved: {path}")
 
 
@@ -323,8 +321,10 @@ def parse_args(argv=None):
     parser.add_argument("--skip_if", action="store_true", help="Skip IFBench and IFEval.")
     parser.add_argument("--skip_safety", action="store_true",
                         help="Skip the safety and overrefusal test sets.")
+    parser.add_argument("--require_complete", action="store_true",
+                        help="Require complete default scores before checkpoint deletion.")
     parser.add_argument("--limit", type=int,
-                        help="Use only the first N prompts of every benchmark (quick test).")
+                        help="Quick test on the first N prompts, saved under limit<N>/.")
     parser.add_argument("--gpus", type=int, default=1,
                         help="Split the prompts over the first N GPUs of CUDA_VISIBLE_DEVICES, "
                              "one engine each (default: 1, in this process).")
@@ -346,6 +346,11 @@ def main(argv=None):
             raise SystemExit("A checkpoint needs --output_dir: results/correlations/<setting> "
                              "(stage 1) or results/selection/<setting> (stage 2)")
         args.output_dir = BASELINES_DIR
+    # A smoke test or a subset of the safety suite must never replace full scores or responses.
+    if args.limit is not None:
+        args.output_dir /= f"limit{args.limit}"
+    if not args.skip_safety and not set(eval_safe.TEST_SETS).issubset(args.datasets):
+        args.output_dir /= "datasets_" + "_".join(sorted(set(args.datasets)))
     scores_csv, responses = result_paths(args.output_dir, name, args.responses_root)
     fingerprint = checkpoint_fingerprint(model_id) if os.path.isdir(model_id) else None
     print(f"Model: {model_id} (fingerprint {fingerprint})\nScores: {scores_csv}\n"
@@ -363,6 +368,8 @@ def main(argv=None):
     if datasets:
         rows = eval_safe.save_results(datasets, responses) + rows
     save_scores(scores_csv, rows, fingerprint)
+    if args.require_complete and not evaluated(scores_csv, fingerprint):
+        raise SystemExit("Incomplete evaluation, keeping the checkpoint")
 
 
 if __name__ == "__main__":

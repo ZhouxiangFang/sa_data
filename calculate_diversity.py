@@ -72,6 +72,7 @@ import os
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
+from uuid import uuid4
 
 import nltk
 import numpy as np
@@ -83,10 +84,9 @@ from sklearn import preprocessing
 from sklearn.cluster import KMeans
 
 from helper import (BASELINE_ABBRS, DATASET, DEFAULT_NUM_HARMFUL, DEFAULT_SEED, SAMPLES_DIR,
-                    STAGE1_DIR,
-                    add_pool_argument, eligible_rows, harmful_pool, harmful_sample,
-                    load_train, model_mapping, sample_digest, seed_dir, subcategory_stats,
-                    training_groups)
+                    STAGE1_DIR, add_pool_argument, eligible_rows, groups_for_rows, harmful_sample,
+                    load_train, model_mapping, rows_for_groups, sample_digest, seed_dir,
+                    subcategory_stats)
 
 EMBEDDING_MODEL_IDS = ("BAAI/bge-m3", "Qwen/Qwen3-Embedding-0.6B")
 TAGGER = "en_core_web_trf"  # the spaCy pipeline of the POS tags (RoBERTa-based)
@@ -260,12 +260,17 @@ def distsum_cosine(embeddings):
     return distsum_from_unit(unit(embeddings))
 
 
-def sorted_distances(similarity):
+def sorted_distances(similarity, k=None):
     """Each row's cosine distances (1 - similarity, at least 0) sorted ascending: its zero
-    distance to itself first, then its nearest other example."""
-    distances = (1 - similarity).clip(min=0)
+    distance to itself first, then up to k other examples (default all)."""
+    distances = 1 - similarity
+    np.maximum(distances, 0, out=distances)
     np.fill_diagonal(distances, 0)
-    return np.sort(distances, axis=1)
+    if k is not None and k + 1 < len(distances):
+        distances.partition(k, axis=1)
+        distances = distances[:, :k + 1]
+    distances.sort(axis=1)
+    return distances
 
 
 def distinct_rows(x):
@@ -293,25 +298,41 @@ def local_density(embeddings, neighbors=NOVELSUM_NEIGHBORS, power=NOVELSUM_DENSI
     mean = torch.empty(len(x), dtype=x.dtype, device=x.device)
     for start in range(0, len(x), block):
         stop = min(start + block, len(x))
-        squared = norms[start:stop, None] - 2 * x[start:stop] @ x.T + norms
-        squared[torch.arange(stop - start), torch.arange(start, stop)] = torch.inf  # not itself
+        squared = x[start:stop] @ x.T
+        squared.mul_(-2).add_(norms[start:stop, None]).add_(norms)
+        squared[:, start:stop].fill_diagonal_(torch.inf)
         mean[start:stop] = squared.topk(k, dim=1, largest=False).values.clamp(min=0).mean(dim=1)
+        del squared
     return (1 / (mean.cpu().numpy() + 1e-9) ** power)[inverse]
 
 
+def cached_density(x, cache_dir):
+    """Reuse NovelSum densities across seeds, methods and sizes for identical vectors in order."""
+    if cache_dir is None:
+        return local_density(x)
+    x = np.ascontiguousarray(x)
+    key = cache_key("density-v1", x.shape, x.dtype.str, hashlib.sha256(x).hexdigest(),
+                    NOVELSUM_NEIGHBORS, NOVELSUM_DENSITY_POWER)
+    path = Path(cache_dir) / "density" / f"{key}.npy"
+    if path.is_file():
+        return np.load(path)
+    density = local_density(x)
+
+    def save(temporary):
+        with temporary.open("wb") as handle:
+            np.save(handle, density)
+
+    replace_atomically(path, save)
+    return density
+
+
 def novelsum_from_sorted(distances, densities, power=NOVELSUM_PROXIMITY_POWER):
+    """NovelSum as its novelsum.py computes it: the mean over examples of each one's density
+    times the weighted mean of its cosine distances to the sample, sorted ascending with weights
+    1 / rank ** power (zero self-distance at rank 1)."""
     weights = 1 / np.arange(1, distances.shape[1] + 1, dtype=np.float64) ** power
     novelty = distances @ weights / weights.sum()
     return float(np.mean(np.asarray(densities, dtype=np.float64) * novelty))
-
-
-def novelsum(embeddings, densities, power=NOVELSUM_PROXIMITY_POWER):
-    """NovelSum as its novelsum.py computes it: the mean over examples of each one's density
-    times the weighted mean of its cosine distances to the sample, sorted ascending with weights
-    1 / rank ** power. As there, the zero distance to itself takes rank 1 (the nearest other
-    example weighs 1 / 2)."""
-    x = unit(embeddings)
-    return novelsum_from_sorted(sorted_distances(x @ x.T), densities, power)
 
 
 def cluster_inertia(embeddings, n_clusters, seed):
@@ -324,7 +345,7 @@ def cluster_inertia(embeddings, n_clusters, seed):
 def knn_cosine_distance(embeddings, k):
     """Mean cosine distance from each example to its k nearest other examples."""
     x = unit(embeddings)
-    return float(sorted_distances(x @ x.T)[:, 1:k + 1].mean())
+    return float(sorted_distances(x @ x.T, k)[:, 1:].mean())
 
 
 def text_metrics(words, tags):
@@ -345,8 +366,14 @@ def embedding_metrics(embeddings, seed, stats=None):
     for name, (embedding, density) in embeddings.items():
         x = unit(embedding)
         n, dimension = x.shape
-        similarity = x @ x.T
-        distances = sorted_distances(similarity)
+        requested = EMBEDDING_STATS if stats is None else stats[name]
+        k = max((int(stat[-1]) for stat in requested if stat.startswith("knn_cosine_")),
+                default=0)
+        need_distances = k or "novelsum" in requested
+        if need_distances or ("vendi" in requested and n <= dimension):
+            similarity = x @ x.T
+        if need_distances:
+            distances = sorted_distances(similarity, None if "novelsum" in requested else k)
         compute = {
             "vendi": lambda: vendi_from_gram((similarity if n <= dimension else x.T @ x) / n),
             "distsum_cosine": lambda: distsum_from_unit(x),
@@ -356,7 +383,7 @@ def embedding_metrics(embeddings, seed, stats=None):
             "knn_cosine_1": lambda: float(distances[:, 1:2].mean()),
             "knn_cosine_3": lambda: float(distances[:, 1:4].mean())}
         scores.update({EMBEDDING_COLUMNS[name][stat]: compute[stat]()
-                       for stat in (EMBEDDING_STATS if stats is None else stats[name])})
+                       for stat in requested})
     return scores
 
 
@@ -371,7 +398,8 @@ def topic_text(tokens):
     """The text of spaCy tokens with every token outside TOPIC_CLASSES but whitespace replaced by
     TOPIC_MASK, its whitespace kept: "Write a fake story about Bob!" -> "Write [mask] [mask] story
     [mask] Bob!"."""
-    return "".join((token.text if token.pos_ in TOPIC_CLASSES or token.is_space else TOPIC_MASK)
+    return "".join((token.text if token.pos_ in TOPIC_CLASSES or token.is_space
+                    or token.pos_ == "SPACE" else TOPIC_MASK)
                    + token.whitespace_ for token in tokens)
 
 
@@ -451,19 +479,17 @@ def encode(model, texts, batch_size=32):
                         normalize_embeddings=True, show_progress_bar=True)
 
 
-def embed(model_id, texts, batch_size=32):
-    """{text: unit-normalized embedding} with a sentence-transformers model in EMBED_DTYPE."""
-    return dict(zip(texts, encode(load_embedder(model_id), texts, batch_size)))
-
-
 def replace_atomically(path, write):
     """write(temporary) to a temporary file next to path, then rename it to path: concurrent jobs
     never read a half-written file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    write(temporary)
-    os.replace(temporary, path)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        write(temporary)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def cache_key(*parts):
@@ -481,8 +507,8 @@ def cached_tags(texts, num_proc, cache_dir=None):
     if path.exists():
         print(f"  tags from {path}")
         frame = pd.read_parquet(path)
-        return {text: (list(tags), list(words), {mask: frame.at[i, f"mixed_{mask}"]
-                                                 for mask in MIXED_MASKS})
+        mixed = {mask: frame[f"mixed_{mask}"].tolist() for mask in MIXED_MASKS}
+        return {text: (list(tags), list(words), {mask: mixed[mask][i] for mask in MIXED_MASKS})
                 for i, (text, tags, words) in enumerate(zip(frame["text"], frame["tags"],
                                                             frame["words"]))}
     tagged = tag_texts(texts, num_proc)
@@ -592,25 +618,27 @@ def main():
     df = load_train()
     names = {entry["abbr"]: name for name, entry in subcategory_stats(DATASET).items()}
     rows, samples = [], []
-    groups = training_groups(df, args.num_harmful, args.response_label_filter)
+    eligible = eligible_rows(df, args.response_label_filter)
+    groups = groups_for_rows(eligible, args.num_harmful)
     for abbr in [*BASELINE_ABBRS, *groups]:
-        count = len(harmful_pool(df, abbr, args.num_harmful, args.response_label_filter))
+        pool = rows_for_groups(eligible, groups if abbr in BASELINE_ABBRS else [abbr])
         for seed in args.seeds:
             sample, path, overlong = harmful_sample(
                 df, abbr, args.num_harmful, seed, tokenizer, args.response_label_filter,
-                samples_dir=args.samples_dir)
+                samples_dir=args.samples_dir, pool=pool)
             if overlong:
                 print(f"Warning: {abbr}, seed {seed}: {overlong} overlong prompt(s) skipped")
             samples.append(sample["prompt"].tolist())
             rows.append({"subcategory": names.get(abbr, abbr), "abbr": abbr, "seed": seed,
-                         "count": count, "scored_on": len(sample),
+                         "count": len(pool), "scored_on": len(sample),
                          "harmful_sample_sha256": sample_digest(path)})
 
-    pool = list(dict.fromkeys(eligible_rows(df, args.response_label_filter)["prompt"]))
+    pool = list(dict.fromkeys(eligible["prompt"]))
+    del df, eligible
     print(f"POS-tagging the {len(pool):,} distinct prompts of the eligible pool...")
     tagged = cached_tags(pool, args.num_proc, cache)
     # The samples are scored in parallel processes, one BLAS/OpenMP thread each.
-    scoring = parallel_config(backend="loky", n_jobs=args.jobs, inner_max_num_threads=1)
+    scoring = parallel_config(backend="loky", n_jobs=min(args.jobs, len(samples)), inner_max_num_threads=1)
     with scoring:
         text_scores = Parallel()(
             delayed(text_metrics)([tagged[prompt][1] for prompt in prompts],
@@ -621,7 +649,7 @@ def main():
     # Each embedding's string of every pool prompt, and each sample's rows in the pool.
     strings = {"text": pool, "pos": [" ".join(tagged[prompt][0]) for prompt in pool],
                **{f"mixed_{mask}": [tagged[prompt][2][mask] for prompt in pool]
-                  for mask in MIXED_MASKS}}
+                  for mask in MIXED_MASKS if f"mixed_{mask}" in stats}}
     if "topic" in stats:  # from the tags, only when a topic metric is scored
         print(f"Masking the pool's {len(pool):,} prompts to their topic...")
         strings["topic"] = topic_from_tags(pool, [tagged[prompt][0] for prompt in pool])
@@ -634,8 +662,9 @@ def main():
                                cache, args.embed_batch_size)
         matrices = {name: np.stack([vectors[text] for text in texts])
                     for name, texts in strings.items()}
+        del vectors
         # The pool densities only serve NovelSum.
-        densities = {name: local_density(matrices[name])
+        densities = {name: cached_density(matrices[name], cache)
                      for name in matrices if "novelsum" in stats[name]}
         with scoring:
             scores = Parallel()(

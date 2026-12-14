@@ -3,11 +3,13 @@ and the WildGuard judge prompt.
 
 A run fine-tunes one git20k model on num_harmful harmful examples (default 500) and benign and
 general examples in the mixture's proportion to them (harmful:benign:general, default 1:2:2:
-500 + 1,000 + 1,000; mixture_counts):
+500 + 1,000 + 1,000; or harmful:adversarial_benign:benign:general, e.g. 2:1:3:4: 500 + 250 +
+750 + 1,000; mixture_counts):
   harmful  WildGuardMix train rows of one subcategory with a harmful prompt and a response
            labeled unharmful (with --response_label_filter refusal: also labeled a refusal), or
            the random / evenly baselines over every subcategory large enough to train on
            (random_all / evenly_all: over every subcategory, the whole eligible pool)
+  adversarial_benign  WildJailbreak adversarial_benign pairs (four-weight mixtures only)
   benign   WildJailbreak vanilla_benign pairs
   general  data/git_data_20k.csv instructions
 Each part is drawn by the run seed and saved the first time any stage needs it (training or
@@ -29,6 +31,7 @@ import re
 from dataclasses import dataclass, fields
 from functools import lru_cache
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 
@@ -56,9 +59,19 @@ DEFAULT_SELECTION_DATASETS = ("wildguardmix", "wildjailbreak", "nemotron", "merg
 # --with_short).
 UNNATURAL_DATASETS = ("alert_dpo", "nemotron")
 SHORT_DATASETS = ("nemotron",)
+# Selection and job planning use the same list, independent of old CSVs on disk.
+DEFAULT_OBJECTIVES = ("lexical_hdd", "lexical_distinct_2", "semantic_vendi",
+                      "semantic_distsum_cosine", "syntactic_self_bleu_5",
+                      "syntactic_distinct_5", "syntactic_knn_cosine_3")
+DEFAULT_BASELINES = ("random", "repr_filter", "kmeans", "qdit_5k", "kcenter_greedy_5k",
+                     "novelselect_5k")
 DEFAULT_SEED = 43
 DEFAULT_NUM_HARMFUL = 500  # harmful examples per run (the size of a run; mixture_counts)
 DEFAULT_MIXTURE = (1, 2, 2)  # harmful : benign : general weights (mixture_counts)
+# The parts a mixture's weights are for (mixture_parts): three weights, or four with WildJailbreak's
+# adversarial_benign pairs before the (vanilla) benign ones.
+MIXTURE_PARTS = {3: ("harmful", "benign", "general"),
+                 4: ("harmful", "adversarial_benign", "benign", "general")}
 # Setting folders name their size and mixture relative to the first default, 600 harmful
 # examples at 1:1:1, so the folders of earlier runs keep their names (setting_suffix).
 UNSUFFIXED = (600, (1, 1, 1))
@@ -189,11 +202,16 @@ def subcategory_stats(dataset_name):
         return json.load(handle)[dataset_name]
 
 
+@lru_cache(maxsize=None)
+def _abbreviations(dataset_name):
+    return {name: entry["abbr"] for name, entry in subcategory_stats(dataset_name).items()}
+
+
 def to_abbr(dataset_name, subcategory):
     """Abbreviations of a comma-separated subcategory string (unknown names stay as they are)."""
     if not isinstance(subcategory, str):
         raise ValueError(f"Unsupported subcategory format: {subcategory!r}")
-    abbrs = {name: entry["abbr"] for name, entry in subcategory_stats(dataset_name).items()}
+    abbrs = _abbreviations(dataset_name)
     return [abbrs.get(part.strip(), part.strip()) for part in subcategory.split(",")]
 
 
@@ -230,10 +248,10 @@ def eligible_rows(df, response_label_filter="safe"):
     return clean_pairs(df[keep])
 
 
-def group_sizes(df, response_label_filter="safe"):
+def eligible_group_sizes(rows):
     """{abbr: eligible rows} of every non-benign subcategory, in subcategory_stats.json order
     (a multi-label row counts for each of its subcategories)."""
-    counts = eligible_rows(df, response_label_filter)["sub_abbrs"].explode().value_counts()
+    counts = rows["sub_abbrs"].explode().value_counts()
     return {entry["abbr"]: int(counts.get(entry["abbr"], 0))
             for entry in subcategory_stats(DATASET).values() if entry["abbr"] != "benign"}
 
@@ -241,34 +259,44 @@ def group_sizes(df, response_label_filter="safe"):
 def training_groups(df, harmful_count, response_label_filter="safe"):
     """Subcategories with at least harmful_count eligible rows: each is trained on its own,
     and the random and evenly baselines pool them."""
-    return [abbr for abbr, size in group_sizes(df, response_label_filter).items()
-            if size >= harmful_count]
+    return groups_for_rows(eligible_rows(df, response_label_filter), harmful_count)
 
 
-def baseline_groups(df, abbr, harmful_count, response_label_filter="safe"):
-    """The subcategories baseline abbr pools: the training groups, or (WHOLE_POOL_BASELINES)
-    every subcategory with an eligible row."""
-    if abbr in WHOLE_POOL_BASELINES:
-        return [group for group, size in group_sizes(df, response_label_filter).items() if size]
-    return training_groups(df, harmful_count, response_label_filter)
+def groups_for_rows(rows, harmful_count, abbr=None):
+    """Subcategories in already filtered rows: those with at least harmful_count rows, or
+    (WHOLE_POOL_BASELINES) every subcategory with an eligible row."""
+    minimum = 1 if abbr in WHOLE_POOL_BASELINES else harmful_count
+    return [group for group, size in eligible_group_sizes(rows).items() if size >= minimum]
 
 
 def harmful_pool(df, abbr, harmful_count, response_label_filter="safe"):
     """Eligible rows of subcategory abbr, or of the subcategories a baseline pools
-    (baseline_groups; a multi-label row once)."""
-    targets = (set(baseline_groups(df, abbr, harmful_count, response_label_filter))
-               if abbr in BASELINE_ABBRS + WHOLE_POOL_BASELINES else {abbr})
+    (groups_for_rows; a multi-label row once)."""
     rows = eligible_rows(df, response_label_filter)
+    groups = (groups_for_rows(rows, harmful_count, abbr)
+              if abbr in BASELINE_ABBRS + WHOLE_POOL_BASELINES else [abbr])
+    return rows_for_groups(rows, groups)
+
+
+def rows_for_groups(rows, groups):
+    """Eligible rows with at least one of the requested labels, in dataset order."""
+    targets = set(groups)
     return rows[rows["sub_abbrs"].map(lambda abbrs: not targets.isdisjoint(abbrs)).astype(bool)]
 
 
-def load_wildjailbreak_benign():
-    """WildJailbreak vanilla_benign prompt/response pairs."""
-    df = load_dataset("allenai/wildjailbreak", "train", split="train", delimiter="\t",
-                      keep_default_na=False).to_pandas()
-    df = df[df["data_type"] == "vanilla_benign"]
-    return clean_pairs(df.rename(columns={"vanilla": "prompt", "completion": "response"})
-                       [["prompt", "response"]])
+def load_wildjailbreak_train():
+    """WildJailbreak's train table, shared by the requested parts of a run."""
+    return load_dataset("allenai/wildjailbreak", "train", split="train", delimiter="\t",
+                        keep_default_na=False).to_pandas()
+
+
+def load_wildjailbreak_benign(adversarial=False, train=None):
+    """WildJailbreak vanilla_benign prompt/response pairs (adversarial: the adversarial_benign
+    ones, whose prompt is the adversarial rewrite)."""
+    kind = "adversarial" if adversarial else "vanilla"
+    df = load_wildjailbreak_train() if train is None else train
+    pairs = df.loc[df["data_type"] == f"{kind}_benign", [kind, "completion"]]
+    return clean_pairs(pairs.rename(columns={kind: "prompt", "completion": "response"}))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -276,13 +304,20 @@ def load_wildjailbreak_benign():
 
 
 def parse_mixture(text):
-    """(harmful, benign, general) weights from "H:B:G" (positive integers), for --mixture."""
+    """Weights from "H:B:G" (harmful, benign, general) or "H:A:B:G" (harmful, adversarial benign,
+    benign, general; MIXTURE_PARTS), positive integers, for --mixture."""
     parts = str(text).split(":")
-    if len(parts) != 3 or not all(part.isdigit() and int(part) > 0 for part in parts):
+    if len(parts) not in MIXTURE_PARTS or not all(part.isdigit() and int(part) > 0
+                                                  for part in parts):
         raise argparse.ArgumentTypeError(
-            f"--mixture is harmful:benign:general, three positive integers such as 1:2:2; "
-            f"got {text!r}")
+            f"--mixture is harmful:benign:general or harmful:adversarial_benign:benign:general, "
+            f"positive integers such as 1:2:2 or 2:1:3:4; got {text!r}")
     return tuple(int(part) for part in parts)
+
+
+def mixture_parts(mixture):
+    """The parts of a run's data the mixture's weights are for, in order (MIXTURE_PARTS)."""
+    return MIXTURE_PARTS[len(mixture)]
 
 
 def reduce_mixture(mixture):
@@ -296,6 +331,12 @@ def mixture_name(mixture, separator=":"):
     return separator.join(map(str, reduce_mixture(mixture)))
 
 
+def mixture_label(mixture):
+    """The weights and their meanings for figure titles and legends."""
+    parts = ":".join(mixture_parts(mixture)).replace("_", " ")
+    return f"{parts} {mixture_name(mixture)}"
+
+
 def add_size_arguments(parser):
     """--num_harmful and --mixture, the size and mixture of a run (mixture_counts)."""
     parser.add_argument(
@@ -304,24 +345,26 @@ def add_size_arguments(parser):
              "follow --mixture")
     parser.add_argument(
         "--mixture", type=parse_mixture, default=DEFAULT_MIXTURE,
-        help=f"harmful:benign:general weights (default {mixture_name(DEFAULT_MIXTURE)}: "
+        help=f"harmful:benign:general (or harmful:adversarial_benign:benign:general) weights "
+             f"(default {mixture_name(DEFAULT_MIXTURE)}: "
              f"{DEFAULT_NUM_HARMFUL} harmful come with "
              f"{mixture_counts()[1]:,} benign and {mixture_counts()[2]:,} general)")
 
 
 def mixture_counts(num_harmful=DEFAULT_NUM_HARMFUL, mixture=DEFAULT_MIXTURE):
-    """(harmful, benign, general) example counts of a run: num_harmful harmful examples, and
-    benign and general in the mixture's proportion to them, rounded half up (500 at 1:2:2:
-    500, 1,000, 1,000)."""
-    harmful_weight, benign_weight, general_weight = mixture
+    """Example counts of a run's parts (mixture_parts: harmful, benign, general, or harmful,
+    adversarial benign, benign, general): num_harmful harmful examples, and the others in the
+    mixture's proportion to them, rounded half up (500 at 1:2:2: 500, 1,000, 1,000; at 2:1:3:4:
+    500, 250, 750, 1,000)."""
+    harmful_weight, *weights = mixture
     if num_harmful < 1:
         raise ValueError(f"--num_harmful must be positive; got {num_harmful}")
-    benign, general = ((2 * num_harmful * weight + harmful_weight) // (2 * harmful_weight)
-                       for weight in (benign_weight, general_weight))
-    if min(benign, general) < 1:
+    counts = tuple((2 * num_harmful * weight + harmful_weight) // (2 * harmful_weight)
+                   for weight in weights)
+    if min(counts) < 1:
         raise ValueError(f"--num_harmful {num_harmful} leaves a part of the "
                          f"{mixture_name(mixture)} mixture empty")
-    return num_harmful, benign, general
+    return (num_harmful, *counts)
 
 
 def setting_suffix(num_harmful=DEFAULT_NUM_HARMFUL, mixture=DEFAULT_MIXTURE):
@@ -407,14 +450,21 @@ def read_sample(path):
 
 
 def write_sample(path, sample):
-    """JSON lines (exact strings); the rename makes concurrent writers safe."""
+    """Publish a complete sample once. Return False if another job published it first."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(temporary, "w", encoding="utf-8") as handle:
-        for row in sample.to_dict("records"):
-            handle.write(json.dumps(row) + "\n")
-    os.replace(temporary, path)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as handle:
+            for row in sample.to_dict("records"):
+                handle.write(json.dumps(row) + "\n")
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def sample_digest(path):
@@ -429,6 +479,16 @@ def _digest(path, mtime_ns, size):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
 
 
+def _drop_overlong(rows, path, tokenizer, max_length):
+    """Leave out rows whose formatted prompt does not fit max_length with this tokenizer."""
+    fits = [length < max_length for length in prompt_lengths(rows["prompt"], tokenizer)]
+    skipped = fits.count(False)
+    if skipped:
+        print(f"{path}: left out {skipped:,} prompt(s) of at least {max_length:,} "
+              "tokens with this tokenizer")
+    return rows.loc[fits, ["prompt", "response"]].reset_index(drop=True), skipped
+
+
 def read_or_draw(path, pool, count, draw, tokenizer, max_length, source):
     """(examples, overlong prompts skipped) of one sample: read from path if it exists, else
     drawn with draw() and saved there (path None: nothing is saved). A saved sample must hold
@@ -437,9 +497,10 @@ def read_or_draw(path, pool, count, draw, tokenizer, max_length, source):
     again, so every model shares the rest of the sample."""
     if path is None or not path.exists():
         sample, overlong = draw()
-        if path is not None:
-            write_sample(path, sample)
-        return sample[["prompt", "response"]], overlong
+        if path is None or write_sample(path, sample):
+            return sample[["prompt", "response"]], overlong
+        # Concurrent models can draw different rows when their tokenizers differ.
+        # Use the winner's rows so the logged digest describes the shared sample.
     sample = read_sample(path)
     if len(sample) != count or not {"prompt", "response"} <= set(sample):
         raise ValueError(f"{path}: expected {count:,} prompt/response examples of {source}")
@@ -447,11 +508,7 @@ def read_or_draw(path, pool, count, draw, tokenizer, max_length, source):
     if not all(pair in available for pair in zip(sample["prompt"], sample["response"])):
         raise ValueError(f"{path} holds examples that are not in the current {source} pool; "
                          "delete the file to draw the sample again")
-    fits = [length < max_length for length in prompt_lengths(sample["prompt"], tokenizer)]
-    if not all(fits):
-        print(f"{path}: left out {fits.count(False):,} prompt(s) of at least {max_length:,} "
-              "tokens with this tokenizer")
-    return sample.loc[fits, ["prompt", "response"]].reset_index(drop=True), fits.count(False)
+    return _drop_overlong(sample, path, tokenizer, max_length)
 
 
 def stage1_sample_path(samples_dir, seed, abbr, count, response_label_filter="safe",
@@ -463,16 +520,17 @@ def stage1_sample_path(samples_dir, seed, abbr, count, response_label_filter="sa
 
 
 def harmful_sample(df, abbr, count, seed, tokenizer, response_label_filter="safe",
-                   max_length=DEFAULT_MAX_LENGTH, samples_dir=SAMPLES_DIR):
+                   max_length=DEFAULT_MAX_LENGTH, samples_dir=SAMPLES_DIR, *, pool=None):
     """(examples, sample file or None, overlong) of a stage 1 run's harmful part: count rows of
     harmful_pool(df, abbr), drawn by the seed (evenly, evenly_all: sample_evenly over
     baseline_groups), saved as stage1_sample_path (samples_dir None: not saved)."""
-    pool = harmful_pool(df, abbr, count, response_label_filter)
+    if pool is None:
+        pool = harmful_pool(df, abbr, count, response_label_filter)
     source = f"{DATASET} subcategory {abbr!r}"
 
     def draw():
         if abbr in EVENLY_ABBRS:
-            groups = baseline_groups(df, abbr, count, response_label_filter)
+            groups = groups_for_rows(pool, count, abbr)
             return sample_evenly(pool, count, groups, source, seed, tokenizer, max_length)
         return sample_pairs(pool, count, source, seed, tokenizer, max_length)
 
@@ -486,45 +544,57 @@ def training_examples(abbr, seed, tokenizer, num_harmful=DEFAULT_NUM_HARMFUL,
                       response_label_filter="safe", max_length=DEFAULT_MAX_LENGTH,
                       general_dataset=GENERAL_DATASET, samples_dir=SAMPLES_DIR,
                       train_df=None, benign_pool=None, general_pool=None, selection=None,
-                      mixture=DEFAULT_MIXTURE):
+                      mixture=DEFAULT_MIXTURE, adversarial_benign_pool=None):
     """(the shuffled harmful + benign + general mixture of one run, info): num_harmful
-    harmful examples and the others by the harmful:benign:general mixture (mixture_counts).
+    harmful examples and the others by the mixture (mixture_counts; with four weights an
+    adversarial benign part too).
 
     The harmful part is subcategory (or baseline) abbr of WildGuardMix, or with a selection (a
     Selection, stage 2) the subset select_data.py selected there with method abbr.
-    info: "files" {part: file} (run_files), "available" {part: pool size}, "overlong" prompts
-    skipped while drawing. The pools are loaded unless given.
+    info: "files" (run_files), "available" pool sizes, "counts" actual training counts by
+    part and "overlong" prompts skipped. The pools are loaded unless given.
     """
-    harmful_count, benign_count, general_count = mixture_counts(num_harmful, mixture)
+    parts = mixture_parts(mixture)
+    counts = dict(zip(parts, mixture_counts(num_harmful, mixture)))
+    harmful_count = counts["harmful"]
     files = run_files(abbr, seed, num_harmful, response_label_filter, max_length, selection,
                       samples_dir, general_dataset, mixture)
-    benign_pool = load_wildjailbreak_benign() if benign_pool is None else benign_pool
-    general_pool = (clean_pairs(pd.read_csv(general_dataset)) if general_pool is None
-                    else general_pool)
+    pools = {"benign": benign_pool, "adversarial_benign": adversarial_benign_pool,
+             "general": general_pool}
+    missing = [part for part in parts[1:-1] if pools[part] is None]
+    if missing:
+        train = load_wildjailbreak_train()
+        for part in missing:
+            pools[part] = load_wildjailbreak_benign(part == "adversarial_benign", train)
+        del train
+    if general_pool is None:
+        pools["general"] = clean_pairs(pd.read_csv(general_dataset))
+    names = {"adversarial_benign": "WildJailbreak adversarial_benign",
+             "benign": "WildJailbreak vanilla_benign", "general": Path(general_dataset).stem}
     if selection:
-        harmful, overlong = load_selection(files["harmful"], harmful_count, tokenizer,
-                                           max_length), 0
+        harmful, overlong = load_selection(files["harmful"], harmful_count, tokenizer, max_length)
         available = harmful_count
     else:
         train_df = load_train() if train_df is None else train_df
+        pool = harmful_pool(train_df, abbr, harmful_count, response_label_filter)
         harmful, _, overlong = harmful_sample(train_df, abbr, harmful_count, seed, tokenizer,
-                                              response_label_filter, max_length, samples_dir)
-        available = len(harmful_pool(train_df, abbr, harmful_count, response_label_filter))
-    parts = [harmful]
-    for part, pool, count, name in (
-            ("benign", benign_pool, benign_count, "WildJailbreak vanilla_benign"),
-            ("general", general_pool, general_count, Path(general_dataset).stem)):
-        source = f"{part} ({name})"
+                                              response_label_filter, max_length, samples_dir,
+                                              pool=pool)
+        available = len(pool)
+    samples = [harmful]
+    for part in parts[1:]:
+        pool, count, source = pools[part], counts[part], f"{part} ({names[part]})"
         sample, skipped = read_or_draw(
             files[part], pool, count,
             lambda: sample_pairs(pool, count, source, seed, tokenizer, max_length),
             tokenizer, max_length, source)
-        parts.append(sample)
+        samples.append(sample)
         overlong += skipped
-    mixture = pd.concat(parts, ignore_index=True)
-    mixture = mixture.sample(frac=1, random_state=seed).reset_index(drop=True)
-    available = {"harmful": available, "benign": len(benign_pool), "general": len(general_pool)}
-    return mixture, {"files": files, "available": available, "overlong": overlong}
+    actual = dict(zip(parts, map(len, samples)))
+    mixture = pd.concat(samples, ignore_index=True).sample(frac=1, random_state=seed,
+                                                           ignore_index=True)
+    available = {"harmful": available, **{part: len(pools[part]) for part in parts[1:]}}
+    return mixture, {"files": files, "counts": actual, "available": available, "overlong": overlong}
 
 
 # align.py's settings that change the trained weights; hardware choices (GPUs, micro-batch,
@@ -547,22 +617,26 @@ def run_files(abbr, seed, num_harmful=DEFAULT_NUM_HARMFUL, response_label_filter
     """{part: file} of a run's training data (counts: mixture_counts(num_harmful, mixture)),
     the files training_examples reads or writes (sample files None when samples_dir is None):
       harmful  stage 1: stage1_sample_path; stage 2: the selection's (a Selection) csv
+      adversarial_benign  <samples_dir>/common/seed<seed>/wildjailbreak/
+                          adversarial_benign_<count>.jsonl (four-weight mixtures)
       benign   <samples_dir>/common/seed<seed>/wildjailbreak/vanilla_benign_<count>.jsonl
       general  <samples_dir>/common/seed<seed>/general/<general dataset>_<count>.jsonl"""
-    harmful_count, benign_count, general_count = mixture_counts(num_harmful, mixture)
+    counts = dict(zip(mixture_parts(mixture), mixture_counts(num_harmful, mixture)))
+    harmful_count = counts["harmful"]
     if selection:
-        harmful = selection.csv(seed, abbr, harmful_count)
+        harmful = selection.checked_csv(seed, abbr, harmful_count)
     elif samples_dir is not None:
         harmful = stage1_sample_path(samples_dir, seed, abbr, harmful_count,
                                      response_label_filter, max_length)
     else:
         harmful = None
     common = None if samples_dir is None else Path(samples_dir) / "common"
+    folders = {"adversarial_benign": ("wildjailbreak", "adversarial_benign"),
+               "benign": ("wildjailbreak", "vanilla_benign"),
+               "general": ("general", Path(general_dataset).stem)}
     return {"harmful": harmful, **{
-        part: common and sample_path(common, seed, folder, name, count, max_length)
-        for part, folder, name, count in (
-            ("benign", "wildjailbreak", "vanilla_benign", benign_count),
-            ("general", "general", Path(general_dataset).stem, general_count))}}
+        part: common and sample_path(common, seed, *folders[part], counts[part], max_length)
+        for part in mixture_parts(mixture)[1:]}}
 
 
 def run_fingerprint(model, seed, files, settings):
@@ -574,6 +648,11 @@ def run_fingerprint(model, seed, files, settings):
            **{name: settings[name] for name in TRAINING_SETTINGS},
            **{part: sample_digest(path) for part, path in files.items()}}
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def snapshot_fingerprint(fingerprint, step):
+    """Identify an intermediate update within a particular full training schedule."""
+    return hashlib.sha256(f"{fingerprint}:step={step}".encode()).hexdigest()[:12]
 
 
 def checkpoint_fingerprint(checkpoint):
@@ -599,7 +678,17 @@ class Selection:
     length_by_stratum: bool = False
     mixed_diversity: bool = False
 
+    def default_methods(self):
+        if self.mixed_diversity:
+            return DEFAULT_OBJECTIVES
+        # Length bins can depend on the response even for random.
+        if self.with_response and not self.length_bins:
+            return DEFAULT_OBJECTIVES + DEFAULT_BASELINES[1:]
+        return DEFAULT_OBJECTIVES + DEFAULT_BASELINES
+
     def __post_init__(self):
+        if self.response_label_filter == "refusal" and self.dataset != DATASET:
+            raise ValueError("--response_label_filter refusal requires wildguardmix")
         if self.with_unnatural and self.dataset not in UNNATURAL_DATASETS:
             raise ValueError(f"--with_unnatural applies to {' and '.join(UNNATURAL_DATASETS)}")
         if self.with_short and self.dataset not in SHORT_DATASETS:
@@ -623,6 +712,23 @@ class Selection:
         """The subset of `count` rows that method selected for the seed."""
         return (SAMPLES_DIR / "stage2_selected" / seed_dir(seed) / self.folder
                 / f"{method}_{count}.csv")
+
+    def checked_csv(self, seed, method, count):
+        """Check the selected input even when training skips the selection job."""
+        path = self.csv(seed, method, count)
+        manifest = path.with_suffix(".json")
+        if manifest.is_file():
+            saved = json.loads(manifest.read_text())
+            config = saved["config"]
+            if (saved["method"] != method or config["folder"] != self.folder
+                    or config["seed"] != seed or config["size"] != count
+                    or saved["sha256"] != sample_digest(path)):
+                raise ValueError(f"Selection does not match its manifest: {path}")
+            if method.startswith("length_matched_"):
+                reference = self.csv(seed, method.removeprefix("length_matched_"), count)
+                if not reference.is_file() or saved.get("reference") != sample_digest(reference):
+                    raise ValueError(f"Selection no longer matches its reference: {path}")
+        return path
 
     def methods(self, seed, count):
         """Methods with a selected subset of `count` rows for the seed."""
@@ -674,16 +780,14 @@ def selection_from_args(parser, args, dataset):
 
 
 def load_selection(path, count, tokenizer, max_length=DEFAULT_MAX_LENGTH):
-    """The prompt/response rows of a selected subset, checked like a sample file."""
+    """(prompt/response rows, overlong prompts skipped) of a selected subset, checked like a
+    sample file."""
     if not Path(path).is_file():
         raise ValueError(f"No selected subset {path}; run select_data.py first")
     rows = pd.read_csv(path, keep_default_na=False, dtype=str)  # keeps prompts such as "None"
     if len(rows) != count or not {"prompt", "response"} <= set(rows):
         raise ValueError(f"{path}: expected {count:,} prompt/response rows, found {len(rows):,}")
-    if max(prompt_lengths(rows["prompt"], tokenizer)) >= max_length:
-        raise ValueError(f"{path} holds a prompt of at least {max_length:,} tokens with this "
-                         "tokenizer")
-    return rows[["prompt", "response"]]
+    return _drop_overlong(rows, path, tokenizer, max_length)
 
 
 # ---------------------------------------------------------------------------------------------

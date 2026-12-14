@@ -1,11 +1,11 @@
 """Stage 2: select a diverse harmful training subset from one safety dataset.
 
-    python select_data.py --dataset wildjailbreak --seed 43
-    python select_data.py --dataset wildguardmix --response_label_filter refusal
-    python select_data.py --dataset alert_dpo --methods semantic_vendi random
+    python select_data.py --cache_dir $SELECTION_CACHE --dataset wildjailbreak --seed 43
+    python select_data.py --cache_dir $SELECTION_CACHE --dataset wildguardmix --response_label_filter refusal
+    python select_data.py --cache_dir $SELECTION_CACHE --dataset alert_dpo --methods semantic_vendi random
 
 Datasets: harmful prompts with a safe response, split into vanilla and adversarial strata. Prompts
-equal to a test prompt (any of the seven test sets, case and spaces ignored), prompts of
+equal to a test prompt (including opt-in test sets, case and spaces ignored), prompts of
 --max_length or more tokens, the jailbreak types whose prompts are not natural language (unnatural:
 POS tags cannot describe them; --with_unnatural keeps them, an ablation) and Nemotron's prompts
 under helper.MIN_PROMPT_WORDS (5) words, split on whitespace (mostly chat fragments out of context;
@@ -31,7 +31,7 @@ URL encoded (only Nemotron's sdg_sscr has some).
                  change
 Default datasets (helper.DEFAULT_SELECTION_DATASETS): wildguardmix, wildjailbreak, nemotron and
 merged.
-Vanilla and adversarial rows are never mixed: a subset of --num_harmful rows takes from each stratum its
+By default, selection keeps vanilla and adversarial apart. A subset takes from each stratum its
 natural share (largest remainders), selected from that stratum alone by every method. Every
 method starts from the same --init_size random rows (the same shares; --seed): by default
 INIT_FRACTION (10%) of the subset, rounded (50 at the default 500; until 2026-12-08 always 50).
@@ -66,7 +66,7 @@ names them):
                     to the selected rows times the two rows' densities, sorted, weighted 1/rank
     repr_filter     visits the rows in random order, keeping one if its cosine similarity to
                     every kept row is below a threshold (Liu et al., 2024), the lowest threshold
-                    that fills the stratum's share (bisection)
+                    that fills the stratum's share (search over changes in greedy decisions)
     kmeans          k-means (one cluster per 50 rows of the stratum's share) and an equal
                     number of random rows from each cluster
     qdit_5k kcenter_greedy_5k novelselect_5k
@@ -133,8 +133,8 @@ nemotron[_with_unnatural]_with_short/.
 
 Ablation (--with_response): every method selects on each row's prompt and response together
 (prompt + RESPONSE_SEPARATOR + response: their tags, words, embeddings and lengths) instead of the
-prompt alone; the pool is the same. Random is left out of its default methods (its subset does not
-depend on the text). Its texts are cached in --cache_dir/<tagger>/<dataset>_with_response and its
+prompt alone. Random is omitted by default unless --length_bins makes the strata text-dependent.
+Its texts are cached in --cache_dir/<tagger>/<dataset>_with_response and its
 subsets go to <dataset>[_refusal][_with_unnatural][_with_short]_with_response/.
 
 Ablation (--mixed_diversity, metrics and combined only): each metric is computed on the whole
@@ -172,25 +172,28 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
+from filelock import FileLock
 from numba import get_num_threads, njit, prange, set_num_threads
 from scipy import sparse, stats
 from sklearn import preprocessing
 from sklearn.cluster import KMeans
 
 import calculate_diversity as cd
-from helper import (DEFAULT_MAX_LENGTH, DEFAULT_NUM_HARMFUL, DEFAULT_SEED, MIN_PROMPT_WORDS,
+from helper import (DEFAULT_BASELINES, DEFAULT_MAX_LENGTH, DEFAULT_NUM_HARMFUL, DEFAULT_OBJECTIVES,
+                    DEFAULT_SEED, MIN_PROMPT_WORDS,
                     SAMPLES_DIR, SELECTION_DATASETS, SHORT_DATASETS, UNNATURAL_DATASETS,
                     add_pool_argument, add_selection_arguments, clean_pairs, eligible_rows,
                     extra_safety_test_datasets, load_dataset, load_test_set, load_train,
-                    model_mapping,
+                    load_wildjailbreak_train, model_mapping,
                     overrefusal_test_datasets, pool_tag, prompt_lengths, safety_test_datasets,
-                    selection_from_args, short_prompt)
+                    sample_digest, selection_from_args, short_prompt)
 
 METRICS = tuple(metric.rstrip("↑↓") for metric in cd.SELECTION_METRICS)
 # Metrics selected together, by the mean of their percentile ranks among each step's candidates.
@@ -208,8 +211,7 @@ BASELINES += tuple(POOLED_BASELINES)
 OPTIONAL_METRICS = ("semantic_cluster_inertia", "syntactic_self_bleu_4", "syntactic_distinct_6",
                     "syntactic_pos_vendi", "syntactic_knn_cosine_1")
 # The combined methods are not in it either (since 2026-12-08).
-DEFAULT_METHODS = tuple(name for name in METRICS if name not in OPTIONAL_METRICS) + tuple(
-    name for name in BASELINES if name not in POOLED_BASELINES.values())
+DEFAULT_METHODS = DEFAULT_OBJECTIVES + DEFAULT_BASELINES
 # Controls: random rows with the prompt lengths of a metric's subset (not in the defaults).
 LENGTH_MATCHED = {f"length_matched_{method}": method for method in METRICS + tuple(COMBINED)}
 # Embeddings: calculate_diversity's (the prompts: text, their POS strings: pos, the mixed strings
@@ -287,8 +289,7 @@ def load_wildguardmix(response_label_filter):
 
 def load_wildjailbreak():
     """vanilla: the plain request an adversarial prompt rewrites (the release has no tactics)."""
-    df = load_dataset("allenai/wildjailbreak", "train", split="train", delimiter="\t",
-                      keep_default_na=False).to_pandas()
+    df = load_wildjailbreak_train()
     df = df[df["data_type"].isin(["vanilla_harmful", "adversarial_harmful"])]
     adversarial = df["data_type"] == "adversarial_harmful"
     return pd.DataFrame({"prompt": np.where(adversarial, df["adversarial"], df["vanilla"]),
@@ -386,20 +387,28 @@ def unnatural(dataset, pool):
 def merged_rules(tokenizer, max_length):
     """What decides merged's rows: its settings, the filters' settings, the test sets whose prompts
     leave the pools, and the code that loads, filters and merges them (as JSON reads it back)."""
-    functions = (load_merged, load_pool, unnatural, encoded, normalized, clean_pairs,
-                 eligible_rows, load_train, short_prompt, prompt_lengths, load_test_set,
-                 *(LOADERS[source] for source in MERGED_SOURCES))
+    functions = (_merged_pool, load_pool, unnatural, encoded, normalized, clean_pairs,
+                 eligible_rows, load_train, load_wildjailbreak_train, short_prompt,
+                 prompt_lengths, load_test_set,
+                 *LOADERS.values(), resa_final_answer)
     rules = {"sources": MERGED_SOURCES, "seed": MERGED_SEED, "fields": MERGED_FIELDS,
              "unnatural": [UNNATURAL_DATASETS, HEX_OR_BASE64.pattern, URL_ESCAPE.pattern],
              "short": [SHORT_DATASETS, MIN_PROMPT_WORDS],
              "nemotron": [NEMOTRON_STRATA, NEMOTRON_REFUSALS],
              "test_sets": TEST_SETS,
-             "tokenizer": tokenizer.name_or_path, "max_length": max_length,
+             "tokenizer": (model_mapping.get(tokenizer, tokenizer) if isinstance(tokenizer, str)
+                           else tokenizer.name_or_path), "max_length": max_length,
              "code": cd.cache_key(*map(inspect.getsource, functions))}
     return json.loads(json.dumps(rules))
 
 
 def load_merged(tokenizer, max_length):
+    MERGED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(MERGED_FILE) + ".lock"):
+        return _merged_pool(tokenizer, max_length)
+
+
+def _merged_pool(tokenizer, max_length):
     """merged's rows (see the module doc), index 0..N-1: MERGED_FILE while its rules hold, else
     built anew and saved there."""
     rules = merged_rules(tokenizer, max_length)
@@ -408,9 +417,11 @@ def load_merged(tokenizer, max_length):
         pool = pd.read_parquet(MERGED_FILE).drop(columns="row")
         print(f"{MERGED} pool: {len(pool):,} rows from {MERGED_FILE} (same rules)", flush=True)
         return pool
+    tests = {normalized(prompt) for name in TEST_SETS
+             for prompt in load_test_set(name)["prompt"]}
     parts = []
     for source in MERGED_SOURCES:
-        pool = load_pool(source, "safe", tokenizer, max_length)
+        pool = load_pool(source, "safe", tokenizer, max_length, tests=tests)
         fields = {column: pool[names[source]].fillna("").astype(str).replace("None", "")
                   if source in names else "" for column, names in MERGED_FIELDS.items()}
         parts.append(pool[["prompt", "response", "stratum"]].assign(source=source, **fields))
@@ -424,6 +435,8 @@ def load_merged(tokenizer, max_length):
     borrowed = pool["key"].map(categories).fillna("")
     pool = (pool.assign(category=pool["category"].where(pool["category"] != "", borrowed))
             .drop(columns="key").reset_index(drop=True))
+    # Invalidate the old rules before replacing the pool, including on an interrupted write.
+    cd.replace_atomically(MERGED_RULES, lambda temporary: temporary.write_text("null"))
     cd.replace_atomically(MERGED_FILE, lambda temporary: pool.rename_axis("row").reset_index()
                           .to_parquet(temporary, index=False))
     cd.replace_atomically(MERGED_RULES,
@@ -437,7 +450,7 @@ def load_merged(tokenizer, max_length):
 
 
 def load_pool(dataset, response_label_filter, tokenizer, max_length, with_unnatural=False,
-              with_short=False):
+              with_short=False, tests=None):
     """The dataset's candidate rows (see the module doc), index 0..N-1."""
     if pool_tag(response_label_filter) and dataset != "wildguardmix":
         raise SystemExit(f"--response_label_filter refusal needs refusal labels; {dataset} has none")
@@ -463,10 +476,13 @@ def load_pool(dataset, response_label_filter, tokenizer, max_length, with_unnatu
               flush=True)
         pool = pool[~short]
         counts[0] = len(pool)
-    tests = {normalized(prompt) for name in TEST_SETS
-             for prompt in load_test_set(name)["prompt"]}
+    if tests is None:
+        tests = {normalized(prompt) for name in TEST_SETS
+                 for prompt in load_test_set(name)["prompt"]}
     pool = pool[~pool["prompt"].map(normalized).isin(tests)]
     counts.append(len(pool))
+    if pool.empty:
+        raise SystemExit(f"{dataset}: no candidate rows remain after filtering")
     lengths = np.concatenate([prompt_lengths(pool["prompt"].iloc[start:start + 4096], tokenizer)
                               for start in range(0, len(pool), 4096)])
     pool = pool[lengths < max_length].reset_index(drop=True)
@@ -484,7 +500,8 @@ class Strata:
 
     def __init__(self, names, order=("vanilla", "adversarial"), groups=None):
         self.names = sorted(set(names), key=list(order).index)
-        self.labels = np.asarray([self.names.index(name) for name in names], dtype=np.int64)
+        indices = {name: i for i, name in enumerate(self.names)}
+        self.labels = np.fromiter(map(indices.__getitem__, names), np.int64, len(names))
         self.sizes = np.bincount(self.labels, minlength=len(self.names))
         groups = groups or {name: name for name in self.names}
         keys = list(dict.fromkeys(groups[name] for name in self.names))
@@ -539,9 +556,29 @@ class Features:
     when first needed)."""
 
     def __init__(self, prompts, cache_dir, num_proc):
-        self.prompts, self.counts = prompts, {}
+        self.counts = {}
+        self.prepared = set()
         self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.lock = FileLock(str(self.cache_dir / "features.lock"))
+        # Prompt indices are permanent. Serialize read/append/publish, then release the
+        # lock before selection so readers can work on any immutable prefix.
+        with self.lock:
+            cached = self._append_texts(prompts, num_proc)
+        self.cached = cached
+        index = dict(zip(cached["prompt"], range(len(cached))))
+        self.rows = np.asarray([index[prompt] for prompt in prompts])
+        self.tags = [text.split() for text in cached["tags"].to_numpy()[self.rows]]
+        self.words = [text.split() for text in cached["words"].to_numpy()[self.rows]]
+        untagged = sum(not tags for tags in self.tags)
+        if untagged:
+            raise SystemExit(f"{untagged} prompts have no POS tags; the metrics cannot score them")
+
+    def _append_texts(self, prompts, num_proc):
         path = self.cache_dir / "texts.parquet"
+        if not path.exists() and any(self.cache_dir.glob("*/*.npy")):
+            raise SystemExit(f"{path} is missing but embeddings exist. Use a fresh --cache_dir "
+                             "to avoid pairing vectors with the wrong prompts.")
         cached = pd.read_parquet(path) if path.exists() else None
         known = set() if cached is None else set(cached["prompt"])
         new = [prompt for prompt in dict.fromkeys(prompts) if prompt not in known]
@@ -552,14 +589,7 @@ class Features:
                                 "words": [" ".join(tagged[p][1]) for p in new]})
             cached = new if cached is None else pd.concat([cached, new], ignore_index=True)
             cd.replace_atomically(path, lambda temporary: cached.to_parquet(temporary))
-        self.cached = cached
-        index = dict(zip(cached["prompt"], range(len(cached))))
-        self.rows = np.asarray([index[prompt] for prompt in prompts])
-        self.tags = [cached["tags"].iat[i].split() for i in self.rows]
-        self.words = [cached["words"].iat[i].split() for i in self.rows]
-        untagged = sum(not tags for tags in self.tags)
-        if untagged:
-            raise SystemExit(f"{untagged} prompts have no POS tags; the metrics cannot score them")
+        return cached
 
     def ngrams(self, kind, n):
         if (kind, n) not in self.counts:
@@ -570,15 +600,22 @@ class Features:
         return self.cache_dir / cd.EMBED_DTYPE / f"{EMBEDDING_FILES.get(kind, kind)}.npy"
 
     def prepare(self, kinds):
+        missing = sorted(set(kinds) - self.prepared)
+        if missing:
+            with self.lock:
+                self._prepare(missing)
+            self.prepared.update(missing)
+
+    def _prepare(self, kinds):
         """Embed, with one model load, the cached rows each embedding's file lacks: the prompts
         (kind text), their POS strings (pos), a mask's mixed strings (mixed_<mask>) or their
-        topic strings (topic; both from the cached tags). A file of more rows than texts.parquet
-        is embedded anew."""
+        topic strings (topic; both from the cached tags). Another job may already have embedded
+        a longer prefix."""
         size, starts = len(self.cached), {}
         for kind in kinds:
             done = len(np.load(self.path(kind), mmap_mode="r")) if self.path(kind).exists() else 0
-            if done != size:
-                starts[kind] = done if done < size else 0
+            if done < size:
+                starts[kind] = done
         if not starts:
             return
         prompts, tags = self.cached["prompt"].tolist(), self.cached["tags"].tolist()
@@ -603,9 +640,9 @@ class Features:
               f"{EMBEDDER}...", flush=True)
         vectors = dict(zip(texts, cd.encode(cd.load_embedder(EMBEDDER), texts)))
         for kind, strings in missing.items():
-            matrix = np.stack([vectors[text] for text in strings]).astype(np.float32)
+            matrix = np.stack([vectors[text] for text in strings], dtype=np.float32)
             if starts[kind]:
-                matrix = np.concatenate([np.load(self.path(kind)), matrix])
+                matrix = np.concatenate([np.load(self.path(kind), mmap_mode="r"), matrix])
 
             def save(temporary, matrix=matrix):
                 with open(temporary, "wb") as handle:
@@ -614,11 +651,11 @@ class Features:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def embeddings(self, kind):
-        """float64 unit embeddings of the prompts of an embedding (EMBEDDINGS)."""
+    def embeddings(self, kind, rows=slice(None)):
+        """Load and normalize only the requested pool rows, in their given order."""
         self.prepare([kind])
-        return preprocessing.normalize(
-            np.load(self.path(kind), mmap_mode="r")[self.rows].astype(np.float64))
+        cached = np.load(self.path(kind), mmap_mode="r")
+        return preprocessing.normalize(cached[self.rows[rows]].astype(np.float64), copy=False)
 
 
 def tensor(array, device, dtype=torch.float64):
@@ -782,16 +819,19 @@ class DistinctN:
         self.distinct = counts.getnnz(axis=1).astype(np.float64)
         self.total = np.asarray(counts.sum(axis=1)).ravel().astype(np.float64)
         self.seen = np.zeros(counts.shape[1])
+        self.unique = 0
         self.subset_total = 0.0
 
     def add(self, i):
-        self.seen[self.present.indices[self.present.indptr[i]:self.present.indptr[i + 1]]] = 1
+        grams = self.present.indices[self.present.indptr[i]:self.present.indptr[i + 1]]
+        self.unique += len(grams) - np.count_nonzero(self.seen[grams])
+        self.seen[grams] = 1
         self.subset_total += self.total[i]
 
     def scores(self, rows):
         new = self.distinct[rows] - self.present[rows] @ self.seen
         with np.errstate(invalid="ignore", divide="ignore"):  # 0 / 0 is nan, as the metric
-            return (self.seen.sum() + new) / (self.subset_total + self.total[rows])
+            return (self.unique + new) / (self.subset_total + self.total[rows])
 
 
 class Hdd:
@@ -1068,26 +1108,27 @@ class FacilityLocation:
 
     def __init__(self, x, device, block=1024):
         self.x = tensor(x, device, torch.float32)
-        self.covered = torch.full((len(x),), -math.inf, dtype=torch.float64, device=device)
+        self.covered = torch.full((len(x),), -math.inf, dtype=torch.float32, device=device)
         self.block = block
 
     def add(self, i):
-        self.covered = torch.maximum(self.covered, (self.x @ self.x[i]).double())
+        self.covered = torch.maximum(self.covered, self.x @ self.x[i])
 
     def scores(self, rows):
         covered = self.covered.clamp(min=-1)  # nothing covered yet: every row gains fully
-        gain = torch.cat([((self.x[rows[start:start + self.block]] @ self.x.T).double() - covered)
-                          .clamp_(min=0).sum(dim=1)
-                          for start in range(0, len(rows), self.block)])
-        return covered.sum() + gain
+        gain = torch.cat([
+            (self.x[rows[start:start + self.block]] @ self.x.T).sub_(covered).clamp_(min=0)
+            .sum(dim=1, dtype=torch.float64)
+            for start in range(0, len(rows), self.block)])
+        return covered.sum(dtype=torch.float64) + gain
 
 
 class NovelSelect:
     """Score: NovelSum's novelty of a row given the selected rows (novelselect.py)."""
 
-    def __init__(self, x, size, device):
+    def __init__(self, x, size, device, cache_dir=None):
         self.x = tensor(x, device)
-        self.density = tensor(cd.local_density(x), device)  # among the stratum's rows
+        self.density = tensor(cd.cached_density(x, cache_dir), device)  # among the stratum's rows
         # weighted[c, j]: density-weighted distance from row c to the j-th selected row.
         self.weighted = torch.empty(len(x), size, dtype=torch.float64, device=device)
         self.rank_weights = 1 / torch.arange(1, size + 1, dtype=torch.float64, device=device)
@@ -1100,7 +1141,7 @@ class NovelSelect:
 
     def scores(self, rows):
         ordered = self.weighted[rows, :self.n].sort(dim=1).values
-        return (ordered * self.rank_weights[:self.n]).mean(dim=1)
+        return ordered @ self.rank_weights[:self.n] / self.n
 
 
 class RankMean:
@@ -1129,6 +1170,8 @@ class Local:
 
     def __init__(self, objective, rows):
         self.objective, self.rows = objective, np.asarray(rows)
+        if hasattr(objective, "value"):
+            self.value = objective.value
 
     def add(self, i):
         self.objective.add(int(np.searchsorted(self.rows, i)))
@@ -1175,6 +1218,8 @@ def greedy_select(objective, initial, strata_rows, quotas, rngs, candidates=None
     free = [~np.isin(rows, selected) for rows in strata_rows]
     quotas = np.asarray(quotas)
     room = quotas - np.asarray([(~mask).sum() for mask in free])
+    if (room < 0).any() or any(q > len(rows) for q, rows in zip(quotas, strata_rows)):
+        raise ValueError(f"{label}: quotas must fit the strata and include the initial rows")
     size, scores, start = len(selected) + room.sum(), [], time.time()
     while room.any():
         stratum = int(np.argmax(room / np.maximum(quotas, 1)))
@@ -1205,15 +1250,19 @@ def greedy_select(objective, initial, strata_rows, quotas, rngs, candidates=None
 def filter_rows(x, order, initial, threshold, limit):
     """Rows of `order` kept in turn: cosine similarity to every kept row below `threshold`."""
     kept = np.empty(len(initial) + limit, dtype=np.int64)
-    kept[:len(initial)] = initial
+    kept_x = np.empty((len(initial) + limit, x.shape[1]), dtype=x.dtype)
+    for j in range(len(initial)):
+        kept[j] = initial[j]
+        kept_x[j] = x[initial[j]]
     count = len(initial)
     closest = np.empty(limit)
     for row in order:
         if count == len(kept):
             break
         largest = -np.inf
+        vec = x[row]
         for j in range(count):
-            similarity = np.dot(x[row], x[kept[j]])
+            similarity = np.dot(vec, kept_x[j])
             if similarity > largest:
                 largest = similarity
                 if largest >= threshold:
@@ -1221,31 +1270,98 @@ def filter_rows(x, order, initial, threshold, limit):
         if largest < threshold:
             closest[count - len(initial)] = largest
             kept[count] = row
+            kept_x[count] = vec
             count += 1
     return kept[len(initial):count], closest[:count - len(initial)]
 
 
+@njit(cache=True)
+def first_feasible_filter(x, order, initial, limit, upper):
+    """Walk the greedy decisions in increasing threshold order, up to a known feasible bound.
+
+    At each step the next possible change is the smallest maximum similarity among rejected
+    rows. Until then exactly the same prefix is kept at every row, even though the final
+    count need not be monotone. Use inclusive cutoffs (strict threshold just above cutoff).
+    """
+    # Rows blocked by the fixed initial set at upper can never enter the search.
+    rows = np.empty_like(order)
+    fixed = np.empty(len(order))
+    n = 0
+    for row in order:
+        largest = -np.inf
+        for i in initial:
+            largest = max(largest, np.dot(x[row], x[i]))
+            if largest >= upper:
+                break
+        if largest < upper:
+            rows[n], fixed[n] = row, largest
+            n += 1
+    # At least limit rows must pass the initial set alone.
+    if n < limit:
+        raise ValueError("Too few feasible rows within the similarity bound")
+    cutoff = np.partition(fixed[:n], limit - 1)[limit - 1]
+    kept = np.empty(limit, dtype=np.int64)
+    closest = np.empty(limit)
+    # Memoize only similarities actually visited, capped at 128 MiB.
+    slots = np.full(n, -1, dtype=np.int64)
+    cache = np.full((min(n, (128 << 20) // (4 * n)), n), np.nan, dtype=np.float32)
+    used = 0
+    while cutoff < upper:
+        count = 0
+        next_cutoff = upper
+        for i in range(n):
+            largest = fixed[i]
+            if largest >= next_cutoff:
+                continue
+            for j in range(count):
+                k = kept[j]
+                slot = slots[k]
+                if slot < 0:
+                    similarity = np.dot(x[rows[i]], x[rows[k]])
+                else:
+                    similarity = cache[slot, i]
+                    if np.isnan(similarity):
+                        similarity = np.dot(x[rows[i]], x[rows[k]])
+                        cache[slot, i] = similarity
+                largest = max(largest, similarity)
+                if largest >= next_cutoff:
+                    break
+            if largest > cutoff:
+                next_cutoff = min(next_cutoff, largest)
+            else:
+                kept[count], closest[count] = i, largest
+                count += 1
+                if count == limit:
+                    return rows[kept], closest, cutoff
+                if slots[i] < 0 and used < len(cache):
+                    slots[i] = used
+                    used += 1
+        cutoff = next_cutoff
+    raise ValueError("No feasible Repr Filter threshold within the bound")
+
+
 def repr_filter(x, initial, quota, rng):
-    """Repr Filter from `initial` up to `quota` rows, at the lowest threshold that fills it
-    (bisection)."""
+    """Greedy Repr Filter at its first feasible cosine-similarity cutoff."""
     x = np.ascontiguousarray(x, dtype=np.float32)
     order = rng.permutation(len(x))
     order = order[~np.isin(order, initial)]
     initial = np.asarray(initial, dtype=np.int64)
-    quota -= len(initial)
-    low, high = -1.0, 1.0 + 1e-6
-    best = filter_rows(x, order, initial, high, quota)
-    if len(best[0]) < quota:
-        raise SystemExit("Repr Filter: too few rows with distinct embeddings")
-    for _ in range(30):
+    limit = quota - len(initial)
+    if not limit:
+        return initial.tolist(), []
+    if not 0 < limit <= len(order):
+        raise ValueError("Repr Filter quota must fit the pool and include the initial rows")
+    # A few probes prune the pool. Only a successful probe can lower the upper bound.
+    low, high = -1.0, 1.0 + 1e-5
+    for _ in range(11):
         middle = (low + high) / 2
-        result = filter_rows(x, order, initial, middle, quota)
-        if len(result[0]) == quota:
-            best, high = result, middle
+        if len(filter_rows(x, order, initial, middle, limit)[0]) == limit:
+            high = middle
         else:
             low = middle
-    print(f"  Repr Filter threshold: cosine similarity below {high:.4f}", flush=True)
-    return initial.tolist() + best[0].tolist(), best[1].tolist()
+    rows, closest, cutoff = first_feasible_filter(x, order, initial, limit, high)
+    print(f"  Repr Filter cutoff: cosine similarity <= {cutoff:.6f}", flush=True)
+    return initial.tolist() + rows.tolist(), closest.tolist()
 
 
 def kmeans_select(x, initial, quota, n_clusters, seed, rng):
@@ -1286,7 +1402,7 @@ def cluster_quotas(labels, initial, quota, clusters):
     return held
 
 
-def select_baseline(name, x, initial, quota, seed, rng, device, label=None):
+def select_baseline(name, x, initial, quota, seed, rng, device, label=None, cache_dir=None):
     """A baseline on one stratum (local row indices): its rows and a score per added row. A
     POOLED_BASELINES name runs its greedy baseline on a fresh POOLED_SIZE pool per step."""
     label, candidates = label or name, POOLED_SIZE if name in POOLED_BASELINES else None
@@ -1301,18 +1417,18 @@ def select_baseline(name, x, initial, quota, seed, rng, device, label=None):
                              rng)
     objective = {"qdit": lambda: FacilityLocation(x, device),
                  "kcenter_greedy": lambda: KCenterGreedy(x, device),
-                 "novelselect": lambda: NovelSelect(x, quota, device)}[name]()
+                 "novelselect": lambda: NovelSelect(x, quota, device, cache_dir)}[name]()
     return greedy_select(objective, initial, [np.arange(len(x))], [quota], [rng],
                          candidates=candidates, label=label)
 
 
 def metric_select(method, features, initial, strata_rows, quotas, rngs, candidates, seed,
-                  device, label):
+                  device, label, scope=None):
     """Greedy selection under one metric, computed on all the given strata's rows together;
     returns the rows and the metric on the initial rows, then after each added row (COMBINED:
     nan for the initial rows, then each added row's mean percentile rank)."""
     if method in COMBINED:
-        built = [build_objective(part, features, int(sum(quotas)), seed, device)
+        built = [build_objective(part, features, int(sum(quotas)), seed, device, scope)
                  for part in COMBINED[method]]
         selected, added = greedy_select(RankMean([objective for objective, _ in built]),
                                         initial, strata_rows, quotas, rngs, candidates,
@@ -1321,11 +1437,14 @@ def metric_select(method, features, initial, strata_rows, quotas, rngs, candidat
             print(f"  {label}: {part} {reference(initial):.6f} -> {reference(selected):.6f}",
                   flush=True)
         return selected, [math.nan] * len(initial) + added
-    objective, reference = build_objective(method, features, int(sum(quotas)), seed, device)
+    objective, reference = build_objective(method, features, int(sum(quotas)), seed, device, scope)
     selected, added = greedy_select(objective, initial, strata_rows, quotas, rngs, candidates,
                                     minimize="self_bleu" in method, label=label)
     del objective
-    first, last = reference(initial), reference(selected)
+    first = reference(initial)
+    if not added:
+        return selected, [first] * len(initial)
+    last = reference(selected)
     # The incremental score must equal the metric from scratch (k-means keeps the best solution
     # it found, which a fresh fit may miss).
     if not method.endswith("cluster_inertia") and not math.isclose(
@@ -1343,8 +1462,8 @@ def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, ca
     then after each added row); for rank, nan then each added row's mean percentile rank; for
     surface_top10, nan then each added row's semantic score."""
     semantic, mode, surface = HYBRIDS[method]
-    x = features.embeddings("text")[rows]
-    objective, reference = build_objective(surface, features, quota, seed, device)
+    x = features.embeddings("text", rows)
+    objective, reference = build_objective(surface, features, quota, seed, device, rows)
     if mode == "clusters":
         # The kmeans baseline's clusters and rows per cluster (each cluster a quota of its own).
         clusters = min(max(1, quota // cd.EXAMPLES_PER_CLUSTER), len(rows))
@@ -1356,7 +1475,7 @@ def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, ca
             candidates, label=label)
     else:
         base = Local(FacilityLocation(x, device) if semantic == "qdit"
-                     else NovelSelect(x, quota, device), rows)
+                     else NovelSelect(x, quota, device, getattr(features, "cache_dir", None)), rows)
         combined = {"rank": lambda: RankMean([base, objective]),
                     "top10": lambda: Shortlist(base, objective, SHORTLIST_FRACTION),
                     "surface_top10": lambda: Shortlist(objective, base, SHORTLIST_FRACTION)}[mode]()
@@ -1367,7 +1486,7 @@ def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, ca
     print(f"  {label}: {surface} {first:.6f} -> {last:.6f}", flush=True)
     if mode in ("rank", "surface_top10"):
         return selected, [math.nan] * len(initial) + added
-    if not math.isclose(added[-1], last, rel_tol=1e-6, abs_tol=1e-9):
+    if added and not math.isclose(added[-1], last, rel_tol=1e-6, abs_tol=1e-9):
         raise SystemExit(f"{label}: final score {added[-1]!r} differs from {surface} on the "
                          f"selected rows, {last!r}")
     return selected, [first] * len(initial) + added
@@ -1379,6 +1498,8 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
     added row; order counts within the stratum); a baseline's score is empty for initial rows.
     With mixed (an ablation, metrics and combined only), one metric on the whole subset: each
     step still draws its pool from one stratum, the one furthest below its share."""
+    if size > len(strata.labels):
+        raise ValueError("Subset size exceeds the available pool")
     quotas = strata.quotas(size)
     if mixed:
         rows = [strata.rows(stratum) for stratum in range(len(quotas))]
@@ -1393,15 +1514,21 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
     units = ([[stratum] for stratum in range(len(quotas))] if method in PER_STRATUM
              else strata.groups)
     for unit in units:
+        if not quotas[unit].sum():
+            continue
         rows = [strata.rows(stratum) for stratum in unit]
         start = [int(row) for part in rows for row in part if int(row) in initial]
         rngs = [np.random.default_rng((seed, stratum)) for stratum in unit]
         quota = int(sum(quotas[stratum] for stratum in unit))
+        if len(start) > quota:
+            raise ValueError(f"{method}: initial rows exceed the quota for {unit}")
         if method in BASELINES or method in EMBEDDING_BASELINES:
             baseline, embedding = EMBEDDING_BASELINES.get(method, (method, "text"))
-            local = [int(i) for i in np.flatnonzero(np.isin(rows[0], start))]
-            picked, added = select_baseline(baseline, features.embeddings(embedding)[rows[0]],
-                                            local, quota, seed, rngs[0], device, method)
+            local = np.searchsorted(rows[0], start).tolist()
+            x = rows[0] if baseline == "random" else features.embeddings(embedding, rows[0])
+            picked, added = select_baseline(baseline, x, local, quota, seed, rngs[0], device,
+                                            method, getattr(features, "cache_dir", None))
+            del x
             picked, added = [int(rows[0][i]) for i in picked], [math.nan] * len(start) + added
         elif method in HYBRIDS:
             label = f"{method} ({strata.names[unit[0]]})"
@@ -1409,11 +1536,11 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
                                           rngs[0], candidates, device, label)
         else:
             label = f"{method} ({' + '.join(strata.names[stratum] for stratum in unit)})"
+            scope = rows[0] if len(rows) == 1 else np.sort(np.concatenate(rows))
             picked, added = metric_select(method, features, start, rows,
                                           [quotas[stratum] for stratum in unit], rngs,
-                                          candidates, seed, device, label)
-        if device == "cuda":
-            torch.cuda.empty_cache()
+                                          candidates, seed, device, label,
+                                          scope if len(scope) < len(strata.labels) else None)
         selected += picked
         scores += added
         orders += [0] * len(start) + list(range(1, quota - len(start) + 1))
@@ -1430,37 +1557,43 @@ def embeddings_of(method):
         return {EMBEDDING_METRICS[method][0]}
     if method in EMBEDDING_BASELINES:
         return {EMBEDDING_BASELINES[method][1]}
-    return {"text"} if method in BASELINES else set()
+    return {"text"} if method in BASELINES and method != "random" else set()
 
 
-def build_objective(metric, features, size, seed, device):
-    """(objective, metric computed from scratch on pool rows) for a set of `size` rows."""
+def build_objective(metric, features, size, seed, device, rows=None):
+    """(objective, metric computed from scratch on pool rows) for a set of `size` rows.
+    With sorted pool indices `rows`, embedding objectives load only those rows."""
     n_clusters = max(1, size // cd.EXAMPLES_PER_CLUSTER)
-    pick = lambda items: lambda rows: [items[i] for i in rows]
+    pick = lambda items: lambda indices: [items[i] for i in indices]
     words, tags = pick(features.words), pick(features.tags)
     if metric == "lexical_hdd":
-        return Hdd(features.ngrams("words", 1), device), lambda rows: cd.hdd(words(rows))
+        return Hdd(features.ngrams("words", 1), device), lambda indices: cd.hdd(words(indices))
     if metric == "lexical_distinct_2":
-        return DistinctN(features.ngrams("words", 2)), lambda rows: cd.distinct_n(words(rows), 2)
+        return DistinctN(features.ngrams("words", 2)), lambda indices: cd.distinct_n(words(indices), 2)
     if metric.startswith("syntactic_distinct_"):
         n = int(metric[-1])
-        return DistinctN(features.ngrams("tags", n)), lambda rows: cd.distinct_n(tags(rows), n)
+        return DistinctN(features.ngrams("tags", n)), lambda indices: cd.distinct_n(tags(indices), n)
     if metric.startswith("syntactic_self_bleu_"):
         k = int(metric[-1])
         objective = PosSelfBleu([features.ngrams("tags", n) for n in range(1, k + 1)],
                                 [len(seq) for seq in features.tags], device)
-        return objective, lambda rows: cd.pos_self_bleu(tags(rows), k)[k - 1]
+        return objective, lambda indices: cd.pos_self_bleu(tags(indices), k)[k - 1]
     embedding, stat = EMBEDDING_METRICS[metric]
-    x = features.embeddings(embedding)
+    x = features.embeddings(embedding) if rows is None else features.embeddings(embedding, rows)
+    at = ((lambda indices: x[indices]) if rows is None
+          else (lambda indices: x[np.searchsorted(rows, indices)]))
     if stat == "vendi":
-        return Vendi(x), lambda rows: cd.vendi_score(x[rows])
-    if stat == "distsum_cosine":
-        return DistSum(x, device), lambda rows: cd.distsum_cosine(x[rows])
-    if stat == "cluster_inertia":
-        return (ClusterInertia(x, n_clusters, seed, device),
-                lambda rows: cd.cluster_inertia(x[rows], n_clusters, seed))
-    k = int(stat[-1])
-    return KnnCosine(x, k, device), lambda rows: cd.knn_cosine_distance(x[rows], k)
+        objective, reference = Vendi(x), lambda indices: cd.vendi_score(at(indices))
+    elif stat == "distsum_cosine":
+        objective, reference = DistSum(x, device), lambda indices: cd.distsum_cosine(at(indices))
+    elif stat == "cluster_inertia":
+        objective = ClusterInertia(x, n_clusters, seed, device)
+        reference = lambda indices: cd.cluster_inertia(at(indices), n_clusters, seed)
+    else:
+        k = int(stat[-1])
+        objective = KnnCosine(x, k, device)
+        reference = lambda indices: cd.knn_cosine_distance(at(indices), k)
+    return (objective if rows is None else Local(objective, rows)), reference
 
 
 def length_bins(lengths, bins, within=None):
@@ -1506,10 +1639,83 @@ def reference_rows(path, pool, initial):
         raise SystemExit(f"{path} is missing: select its method first")
     subset = pd.read_csv(path, keep_default_na=False, dtype=str)
     rows, orders = subset["row"].astype(int).to_numpy(), subset["order"].astype(int).to_numpy()
-    if (rows.max() >= len(pool) or (pool["prompt"].to_numpy()[rows] != subset["prompt"]).any()
+    if (len(rows) == 0 or rows.min() < 0 or rows.max() >= len(pool)
+            or len(set(rows)) != len(rows)
+            or (pool["prompt"].to_numpy()[rows] != subset["prompt"]).any()
+            or (pool["response"].to_numpy()[rows] != subset["response"]).any()
             or set(rows[orders == 0].tolist()) != set(initial)):
         raise SystemExit(f"{path} does not match this pool or its initial rows")
     return rows.tolist()
+
+
+def initial_requirement(method, quota):
+    """Minimum initial sample for this objective, in its actual scoring scope."""
+    if method in COMBINED:
+        return max(initial_requirement(part, quota) for part in COMBINED[method])
+    if method in HYBRIDS:
+        return initial_requirement(HYBRIDS[method][2], quota)
+    if method in EMBEDDING_METRICS:
+        _, stat = EMBEDDING_METRICS[method]
+        if stat.startswith("knn_cosine_"):
+            return int(stat[-1]) + 1
+        if stat == "cluster_inertia":
+            return max(1, quota // cd.EXAMPLES_PER_CLUSTER)
+        return 2 if stat == "distsum_cosine" else 1
+    if method.startswith("syntactic_self_bleu_"):
+        return 2
+    if method.startswith(("novelselect", "kcenter_greedy")):
+        return 1
+    return 0
+
+
+def validate_initial(strata, starts, quotas, methods, mixed):
+    for name, start, quota in zip(strata.names, starts, quotas):
+        if start > quota:
+            raise ValueError(f"--init_size gives {name} more rows than its quota of {quota}")
+    for method in methods:
+        units = [list(range(len(starts)))] if mixed else strata.groups
+        if method in PER_STRATUM:
+            units = [[i] for i in range(len(starts))]
+        for unit in units:
+            total, start = int(quotas[unit].sum()), int(starts[unit].sum())
+            minimum = initial_requirement(method, total)
+            if total and start < minimum:
+                scope = " + ".join(strata.names[i] for i in unit)
+                raise ValueError(f"--init_size gives {scope} {start} initial rows; "
+                                 f"{method} needs {minimum}")
+
+
+def selection_config(args, selection):
+    """Settings affecting row selection that the subset filename alone cannot verify."""
+    rules = merged_rules(args.model, args.max_length)
+    return {"version": 1, "folder": selection.folder, "seed": args.seed,
+            "size": args.num_harmful, "init_size": args.init_size, "candidates": args.candidates,
+            "rules": rules, "tagger": cd.TAGGER, "tagging_version": cd.TAGGING_VERSION,
+            "embedder": EMBEDDER, "dtype": cd.EMBED_DTYPE}
+
+
+def reusable_subset(path, config, method, reference=None):
+    if not path.exists():
+        return False
+    meta = path.with_suffix(".json")
+    if not meta.exists():
+        # Pre-manifest selections are historical inputs. Do not invent provenance for them.
+        if (config["init_size"] == round(INIT_FRACTION * config["size"])
+                and config["candidates"] == POOLED_SIZE
+                and config["rules"]["tokenizer"] == model_mapping["qwen2.5_git20k"]
+                and config["rules"]["max_length"] == DEFAULT_MAX_LENGTH):
+            print(f"Warning: keeping legacy subset {path} without verified selection settings",
+                  file=sys.stderr)
+            return True
+    else:
+        saved = json.loads(meta.read_text())
+        if (saved.get("config") == config and saved.get("method") == method
+                and saved.get("sha256") == sample_digest(path)
+                and (reference is None or (reference.is_file()
+                     and saved.get("reference") == sample_digest(reference)))):
+            return True
+    raise SystemExit(f"{path}: incompatible selection settings, reference or contents. "
+                     "Keep the old run separate or use --overwrite to reselect explicitly.")
 
 
 def main():
@@ -1520,8 +1726,7 @@ def main():
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--methods", nargs="+",
                         choices=(METRICS + tuple(COMBINED) + BASELINES + tuple(LENGTH_MATCHED)
-                                 + tuple(HYBRIDS) + EMBEDDING_VARIANTS),
-                        default=list(DEFAULT_METHODS))
+                                 + tuple(HYBRIDS) + EMBEDDING_VARIANTS))
     add_selection_arguments(parser)
     parser.add_argument("--num_harmful", type=int, default=DEFAULT_NUM_HARMFUL,
                         help="Subset size: a run's harmful examples "
@@ -1529,7 +1734,7 @@ def main():
     parser.add_argument("--init_size", type=int,
                         help="Random rows every method starts from (default: "
                              f"{INIT_FRACTION:.0%}% of --num_harmful, rounded)")
-    parser.add_argument("--candidates", type=int, default=5000,
+    parser.add_argument("--candidates", type=int, default=POOLED_SIZE,
                         help="Size of the pool a metric step draws from one stratum (default: 5,000)")
     parser.add_argument("--model", default="qwen2.5_git20k", help="Tokenizer for --max_length")
     parser.add_argument("--max_length", type=int, default=DEFAULT_MAX_LENGTH)
@@ -1543,22 +1748,34 @@ def main():
         args.init_size = round(INIT_FRACTION * args.num_harmful)
     if not 0 < args.init_size < args.num_harmful:
         parser.error("--init_size must be positive and below --num_harmful")
+    if min(args.candidates, args.threads, args.num_proc, args.max_length) < 1:
+        parser.error("--candidates, --threads, --num_proc and --max_length must be positive")
+    selection = selection_from_args(parser, args, args.dataset)
+    args.methods = list(dict.fromkeys(args.methods or selection.default_methods()))
     if args.mixed_diversity:
         if set(args.methods) & set(LENGTH_MATCHED):
             parser.error("--mixed_diversity has no length_matched controls")
-        if set(args.methods) & PER_STRATUM and args.methods != list(DEFAULT_METHODS):
+        if set(args.methods) & PER_STRATUM:
             parser.error("--mixed_diversity applies to the metrics and combined only")
-        args.methods = [method for method in args.methods if method not in PER_STRATUM]
-    if args.with_response and args.methods == list(DEFAULT_METHODS):
-        args.methods.remove("random")
     set_num_threads(min(args.threads, get_num_threads()))
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    selection = selection_from_args(parser, args, args.dataset)
+    folder = selection.csv(args.seed, "", args.num_harmful).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    # A control and its reference must see one consistent generation of subsets.
+    with FileLock(str(folder / f".selection_{args.num_harmful}.lock")):
+        run_selection(args, selection, parser, device)
+
+
+def run_selection(args, selection, parser, device):
+    config = selection_config(args, selection)
     paths = {method: selection.csv(args.seed, method, args.num_harmful)
              for method in args.methods}
+    references = {m: selection.csv(args.seed, LENGTH_MATCHED[m], args.num_harmful)
+                  for m in paths if m in LENGTH_MATCHED}
     # The controls last: they read the subsets of their metrics.
-    pending = sorted((method for method in args.methods
-                      if args.overwrite or not paths[method].exists()),
+    pending = sorted((method for method in paths
+                      if args.overwrite or not reusable_subset(
+                          paths[method], config, method, references.get(method))),
                      key=lambda method: method in LENGTH_MATCHED)
     print(f"{args.dataset}, seed {args.seed}: {len(pending)} of {len(args.methods)} selections "
           "to run", flush=True)
@@ -1569,11 +1786,20 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(model_mapping.get(args.model, args.model))
     pool = load_pool(args.dataset, args.response_label_filter, tokenizer, args.max_length,
                      args.with_unnatural, args.with_short)
-    texts = pool["prompt"] + (RESPONSE_SEPARATOR + pool["response"] if args.with_response else "")
-    features = Features(texts.tolist(), args.cache_dir / cd.TAGGER / (
-        args.dataset + ("_with_response" if args.with_response else "")), args.num_proc)
-    features.prepare(set().union(*map(embeddings_of, pending)))
-    lengths = np.asarray([len(words) for words in features.words])
+    if args.num_harmful > len(pool):
+        parser.error(f"--num_harmful exceeds the pool of {len(pool):,} rows")
+    needs_lengths = args.length_bins or any(method in LENGTH_MATCHED for method in pending)
+    objectives = [method for method in pending if method != "random" and method not in LENGTH_MATCHED]
+    features = None
+    if needs_lengths or objectives:
+        texts = pool["prompt"]
+        folder = args.dataset
+        if args.with_response:
+            texts = texts + RESPONSE_SEPARATOR + pool["response"]
+            folder += "_with_response"
+        features = Features(texts.tolist(), args.cache_dir / cd.TAGGER / folder, args.num_proc)
+    if needs_lengths:
+        lengths = np.fromiter(map(len, features.words), np.int64, len(pool))
     if args.length_bins:
         by = pool["stratum"].to_numpy() if args.length_by_stratum else None
         pool["length_bin"] = length_bins(lengths, args.length_bins, by)
@@ -1584,28 +1810,28 @@ def main():
                  for stratum, bin_ in zip(pool["stratum"], pool["length_bin"])]
         groups = ({name: name.rsplit("_", 1)[0] for name in names} if by is not None
                   else None)
-        strata = Strata(cells, [name for name in names if name in set(cells)], groups)
+        strata = Strata(cells, names, groups)
         print("Length bins (tokens): " + ", ".join(
             f"{name} {lengths[strata.rows(i)].min()}-{lengths[strata.rows(i)].max()}"
             for i, name in enumerate(strata.names)), flush=True)
     else:
         strata = Strata(pool["stratum"].tolist())
-    initial = strata.initial(args.init_size, args.seed)
+    starts, quotas = strata.quotas(args.init_size), strata.quotas(args.num_harmful)
     print("Strata (pool / initial / subset): " + ", ".join(
         f"{name} {size:,} / {start} / {final}" for name, size, start, final in zip(
-            strata.names, strata.sizes, strata.quotas(args.init_size),
-            strata.quotas(args.num_harmful))), flush=True)
-    for name, start, quota in zip(strata.names, strata.quotas(args.init_size),
-                                  strata.quotas(args.num_harmful)):
-        # KNN-3 needs 4 rows, k-means one per cluster.
-        if start < max(4, quota // cd.EXAMPLES_PER_CLUSTER):
-            parser.error(f"--init_size gives {name} {start} initial rows; it needs "
-                         f"{max(4, quota // cd.EXAMPLES_PER_CLUSTER)}")
+            strata.names, strata.sizes, starts, quotas)), flush=True)
+    try:
+        validate_initial(strata, starts, quotas, objectives, args.mixed_diversity)
+    except ValueError as error:
+        parser.error(str(error))
+    initial = strata.initial(args.init_size, args.seed)
+    if objectives:
+        features.prepare(set().union(*map(embeddings_of, objectives)))
     for method in pending:
         start = time.time()
         if method in LENGTH_MATCHED:
-            reference = reference_rows(
-                selection.csv(args.seed, LENGTH_MATCHED[method], args.num_harmful), pool, initial)
+            reusable_subset(references[method], config, LENGTH_MATCHED[method])
+            reference = reference_rows(references[method], pool, initial)
             selected, scores, orders = length_matched_select(reference, lengths, initial,
                                                              strata, args.seed)
             print(f"  {method}: {len(set(selected) & set(reference)) - len(initial)} of its "
@@ -1616,13 +1842,23 @@ def main():
                                               args.seed, args.candidates, device,
                                               args.mixed_diversity)
         counts = np.bincount(strata.labels[selected], minlength=len(strata.names))
-        if len(set(selected)) != args.num_harmful or (counts != strata.quotas(args.num_harmful)).any():
+        if len(set(selected)) != args.num_harmful or (counts != quotas).any():
             raise SystemExit(f"{method}: {len(set(selected))} rows, strata {counts.tolist()}")
         subset = pool.iloc[selected].rename_axis("row").reset_index().assign(
             order=orders, score=scores)
         columns = ["row", "stratum", "order", "score", *pool.columns.drop("stratum")]
-        cd.replace_atomically(paths[method],
-                              lambda temporary: subset[columns].to_csv(temporary, index=False))
+        def save(temporary):
+            subset[columns].to_csv(temporary, index=False)
+            sources = (Path(__file__), Path(cd.__file__), Path(__file__).with_name("helper.py"))
+            metadata = {"config": config, "method": method, "sha256": sample_digest(temporary),
+                        "code": {src.name: sample_digest(src) for src in sources}}
+            if method in references:
+                metadata["reference"] = sample_digest(references[method])
+            # Publish metadata first. A crash between the two renames leaves a detectable
+            # mismatch instead of a new file that looks like a legacy subset.
+            cd.replace_atomically(paths[method].with_suffix(".json"),
+                                  lambda path: path.write_text(json.dumps(metadata, indent=1)))
+        cd.replace_atomically(paths[method], save)
         print(f"{method}: {time.time() - start:.0f}s; saved {paths[method]}", flush=True)
 
 

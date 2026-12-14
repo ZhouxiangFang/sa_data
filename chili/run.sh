@@ -108,7 +108,7 @@ stage diversity "$CHILI/gpu.sh" python calculate_diversity.py --seeds "$seed" \
     --num_harmful "$harmful" --response_label_filter "$response_label_filter" \
     --results_dir "$results" --cache_dir "$SELECTION_CACHE"
 
-stage post bash "$CHILI/post.sh" "${setting_args[@]}"
+stage post bash "$CHILI/post.sh" "${setting_args[@]}" --models "${models[@]}"
 
 if (( ${#failed[@]} )); then
     echo "Run finished with failed stage(s): ${failed[*]}" >&2

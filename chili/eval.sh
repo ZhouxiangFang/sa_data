@@ -32,6 +32,8 @@ while (( $# )); do
 done
 (( ${#models[@]} )) || { usage >&2; exit 2; }
 
+(( delete )) && eval_args+=(--require_complete)
+
 job_label() { basename "${models[$1]}"; }
 
 run_job() {

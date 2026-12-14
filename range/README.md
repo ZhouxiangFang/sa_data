@@ -38,18 +38,25 @@ Nemotron-SFT-Safety-v2 or `merged` (the default four), or ALERT-DPO or ReSA (its
 without the reasoning), with 7 metrics and six baselines by default (`select_data.py`; semantic
 cluster inertia, POS Self-BLEU-4, POS Distinct-6, POS-embedding Vendi, POS KNN-1 and the combined
 methods only via `--abbrs`).
-Vanilla and adversarial rows are never mixed: each subset keeps their natural shares, and each
+By default, selection is stratified by vanilla and adversarial prompts. Each subset keeps their natural shares, and each
 stratum is selected on its own (a metric's greedy step draws a fresh pool of 5,000 unselected rows
 of the stratum and scores the metric on that stratum's selected rows only). A CPU follow-up job then reruns
-`run.sh ... --skip select` to train and evaluate every subset. Subsets: `samples/stage2_selected/`
-`seed<seed>/<dataset>[_refusal][_with_unnatural][_with_short][_with_response][_mixed]/`. The
+`run.sh ... --skip select` to train and evaluate the same methods. The default plan ignores extra subsets from past
+ablations and rejects missing inputs. Use `--abbrs` to request specific methods.
+New subsets include a JSON file with the selection settings and data digest. Legacy subsets
+without this file remain usable with the default selection options, with a warning from
+`select_data.py` that their original settings are unverified. Subsets: `samples/stage2_selected/`
+`seed<seed>/<dataset>[_refusal][_with_unnatural][_with_short][_with_response][_length<K>[_by_stratum]][_mixed]/`. The
 jailbreak types whose prompts are not natural language (ALERT token_manipulation; Nemotron encoding
 and typos, and wholly encoded prompts) are dropped, since POS tags (spaCy en_core_web_trf, on the
 GPU) describe natural language, and so are Nemotron's prompts under 5 words (whitespace-split;
 mostly chat fragments out of context). Ablations: `--with_unnatural` (ALERT-DPO, Nemotron) keeps the
 unnatural ones; `--with_short` (Nemotron) the short ones; `--with_response` selects on each row's
 prompt + response instead of the prompt alone; `--mixed_diversity` scores each metric on
-both strata together. The default datasets are WildGuardMix, WildJailbreak, Nemotron and `merged`
+both strata together. `--length_bins K` stratifies by length across the pool and
+`--length_by_stratum` makes K bins within each of vanilla and adversarial. Random is omitted
+from the response ablation by default unless length bins are enabled. Mixed diversity runs
+the seven default objectives alone. The default datasets are WildGuardMix, WildJailbreak, Nemotron and `merged`
 (the three pools, each with its own filters, every prompt once: a prompt in several sources keeps
 one source's row at random, with a fixed seed, and any source's category), with a `source` column
 and the sources' category, tactic and response labels.
@@ -77,6 +84,13 @@ earlier folders keep their names: the default is `default_500_mix1-2-2` /
 `selection/<dataset>_500_mix1-2-2`; `default_500` and `<dataset>_500` are 500 at 1:1:1, and
 `default` and `<dataset>` 600 at 1:1:1.
 
+Use `--mixture H:A:B:G` to add WildJailbreak adversarial benign examples as the second part.
+The default is two epochs. Other epoch counts add `_lr<rate>_ep<N>` to both output folders.
+At two epochs, a nondefault learning rate alone adds `_lr<rate>`.
+Limited evaluations and safety subsets have separate output folders. A complete evaluation
+requires all default benchmarks, their full prompt counts and consistent averages before
+automatic checkpoint deletion can proceed.
+
 Outputs (paths from `~/align`; `eval.py` and `range/common.sh` document them):
 - `results/`: scores only. One CSV per evaluated model holds every score (harm per test set,
   overrefusal, IFEval/IFBench, each with an `Avg` row).
@@ -84,7 +98,7 @@ Outputs (paths from `~/align`; `eval.py` and `range/common.sh` document them):
   - `correlations/<setting>/` (stage 1: `default_500_mix1-2-2`, `refusal_500_mix1-2-2`, ...):
     `seed<S>/<model>/<group>.csv`, `diversity/<embedder>/seed<S>.csv` and `mean.csv`,
     `correlations.csv`
-  - `selection/<dataset>[_refusal][_with_unnatural][_with_short][_with_response][_mixed]`
+  - `selection/<dataset>[_refusal][_with_unnatural][_with_short][_with_response][_length<K>[_by_stratum]][_mixed]`
     `[_<harmful>[_mix<H>-<B>-<G>]]/` (stage 2):
     `seed<S>/<model>/<method>.csv`
 - `$RESPONSES_ROOT` (common.sh, passed as eval.py `--responses_root`; default

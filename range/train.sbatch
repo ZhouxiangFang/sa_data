@@ -45,7 +45,7 @@ if (( status == 0 )) && [[ $eval_dir != - ]]; then
     IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-0}"
     echo "$(date '+%F %T') eval $(basename "$checkpoint") on ${#gpus[@]} GPU(s)"
     python "$SA_DIR/eval.py" --model "$checkpoint" --output_dir "$eval_dir" \
-        --responses_root "$RESPONSES_ROOT" --gpus "${#gpus[@]}"
+        --responses_root "$RESPONSES_ROOT" --gpus "${#gpus[@]}" --require_complete
     status=$?
     if (( status == 0 && delete )) && [[ -d $checkpoint && ! -L $checkpoint
                                          && -f $checkpoint/config.json

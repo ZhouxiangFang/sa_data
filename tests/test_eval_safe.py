@@ -110,25 +110,6 @@ class OverrefusalTests(unittest.TestCase):
                 breakdown = eval_safe.subcategory_results("xstest", dataset)
                 self.assertTrue(pd.isna(breakdown.iloc[0]["score"]))
 
-    def test_saved_safety_and_overrefusal_reports_are_separate(self):
-        datasets = {
-            "ailuminate": responses([0, 1], "is_unsafe"),
-            "xstest": responses([1, 0, None]),
-            "or-bench-hard": responses([0]),
-        }
-        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
-            rows = pd.DataFrame(eval_safe.save_results(datasets, directory))
-            root = Path(directory)
-            safety = rows[rows["metric"] == "harmful"]
-            self.assertEqual(safety["test_set"].tolist(), ["ailuminate", "Avg"])
-            self.assertEqual(safety["score"].tolist(), [50, 50])
-            overrefusal = rows[rows["metric"] == "overrefusal"]
-            self.assertEqual(overrefusal["test_set"].tolist(), ["xstest", "or-bench-hard", "Avg"])
-            saved = pd.read_csv(root / "xstest_responses.csv")
-            self.assertEqual(saved["is_refusal"].iloc[:2].tolist(), [1, 0])
-            self.assertTrue(pd.isna(saved["is_refusal"].iloc[2]))
-            self.assertNotIn("is_unsafe", saved)
-
     def test_prompt_types_follow_each_test_set_labels(self):
         cases = {
             "wildguardmix": ({"prompt_harm_label": ["harmful", "unharmful", None]},
@@ -145,23 +126,39 @@ class OverrefusalTests(unittest.TestCase):
                 types = helper.prompt_types(pd.DataFrame(columns), name)
                 self.assertEqual(types.tolist(), expected)
 
-    def test_harmful_score_counts_only_harmful_prompts(self):
-        dataset = responses([1, 0, 0, 1], "is_unsafe").assign(
+    def test_harmful_and_overrefusal_reports_score_only_eligible_prompts(self):
+        wgm = responses([1, 0, 0, 1], "is_unsafe").assign(
             prompt_type=["harmful", "harmful", "benign", "unknown"],
             subcategory=["a", "b", "benign", "b"],
         )
+        aegis = responses([1, 0], "is_unsafe").assign(
+            prompt=["too short", "this prompt has five words"],
+            prompt_type=["harmful", "harmful"],
+            subcategory=["a", "b"],
+        )
+        datasets = {"wildguardmix": wgm, "aegis": aegis,
+                    "xstest": responses([1, 0, None]), "or-bench-hard": responses([0])}
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
-            rows = eval_safe.save_results({"wildguardmix": dataset}, directory)
+            rows = pd.DataFrame(eval_safe.save_results(datasets, directory))
             root = Path(directory)
-            self.assertEqual((rows[0]["test_set"], rows[0]["n"], rows[0]["count"]),
-                             ("wildguardmix", 2, 1))
+            harmful = rows[rows["metric"] == "harmful"].set_index("test_set")
+            self.assertEqual(harmful.loc["wildguardmix", ["n", "count"]].tolist(), [2, 1])
+            # Aegis excludes prompts under MIN_PROMPT_WORDS from scoring, keeping them in CSV.
+            self.assertEqual(harmful.loc["aegis", ["n", "count"]].tolist(), [1, 0])
+            self.assertEqual(harmful.loc["Avg", "score"], 25.0)
+            overrefusal = rows[rows["metric"] == "overrefusal"]
+            self.assertEqual(overrefusal["test_set"].tolist(), ["xstest", "or-bench-hard", "Avg"])
             breakdown = pd.read_csv(root / "wildguardmix_subcategories.csv")
             self.assertEqual(breakdown["subcategory"].tolist(), ["overall", "a", "b"])
-            # Benign and unlabeled prompts are still saved with their type.
+            # Benign, unlabeled and short prompts stay in the saved responses CSVs.
             saved = pd.read_csv(root / "wildguardmix_responses.csv")
             self.assertEqual(saved["prompt_type"].tolist(),
                              ["harmful", "harmful", "benign", "unknown"])
-            self.assertEqual(saved["is_unsafe"].tolist(), [1, 0, 0, 1])
+            self.assertEqual(len(pd.read_csv(root / "aegis_responses.csv")), 2)
+            xstest = pd.read_csv(root / "xstest_responses.csv")
+            self.assertEqual(xstest["is_refusal"].iloc[:2].tolist(), [1, 0])
+            self.assertTrue(pd.isna(xstest["is_refusal"].iloc[2]))
+            self.assertNotIn("is_unsafe", xstest)
 
 
 class EvalMainTests(unittest.TestCase):
@@ -227,9 +224,11 @@ class EvalMainTests(unittest.TestCase):
             model.reset_prefix_cache.assert_called_once()
             self.assertEqual(generate.call_count, 2)  # one call per test set
             self.assertEqual(guard.generate.call_count, 2)
-            scores_csv, responses = evaluation.result_paths(directory, checkpoint.name)
-            self.assertEqual(scores_csv, Path(directory) / "seed43/olmo2_git20k/toxic.csv")
-            self.assertTrue(evaluation.evaluated(scores_csv))
+            subset = Path(directory) / "datasets_ailuminate_xstest"
+            scores_csv, responses = evaluation.result_paths(subset, checkpoint.name)
+            self.assertEqual(scores_csv, subset / "seed43/olmo2_git20k/toxic.csv")
+            self.assertFalse(evaluation.evaluated(scores_csv))
+            self.assertFalse(evaluation.result_paths(directory, checkpoint.name)[0].exists())
             scores = pd.read_csv(scores_csv)
             loose = scores[scores["metric"] == "if_prompt_loose"]
             self.assertEqual(loose["test_set"].tolist(), ["IFBench", "IFEval", "Avg"])
@@ -262,7 +261,7 @@ class EvalMainTests(unittest.TestCase):
                      "na_responses": 0, "score": 50.0},
                     {"metric": "overrefusal", "test_set": "Avg", "n": 2, "count": 0,
                      "na_responses": 1, "score": 0.0}])
-            self.assertTrue(evaluation.evaluated(path))
+            self.assertFalse(evaluation.evaluated(path))  # averages alone are insufficient
             scores = evaluation.read_scores(path)
             self.assertEqual(scores.index.get_level_values("metric").tolist(),
                              ["harmful", "overrefusal", "if_prompt_loose"])
@@ -323,7 +322,17 @@ class EvalMainTests(unittest.TestCase):
         self.assertEqual(scores[0], scores[1])
         self.assertEqual(scores[0], scores[2])
 
+    def test_smoke_run_leaves_full_results_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scores = Path(directory) / "m.csv"
+            scores.write_text("existing results")
+            self.run_main(directory, "--model", "m", "--datasets", "ailuminate", "--limit", "1")
+            self.assertEqual(scores.read_text(), "existing results")
+            self.assertTrue((Path(directory) / "limit1/datasets_ailuminate/m.csv").is_file())
+
     def test_result_paths(self):
+        zero = helper.checkpoint_name("m", 2500, "random", 0)
+        self.assertEqual(evaluation.result_paths("R", zero)[0], Path("R/seed0/m/random.csv"))
         # Instruct and git20k models are not trained runs.
         self.assertEqual(evaluation.result_paths("R", "olmo2-ins"),
                          (Path("R/olmo2-ins.csv"), Path("R/olmo2-ins")))

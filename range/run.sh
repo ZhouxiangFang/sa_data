@@ -60,7 +60,7 @@ setting_setup || exit 2
 [[ -n $selected ]] && skip+=(diversity) || skip+=(select)
 
 export JOB_IDS_FILE=$LOG_DIR/run_${STAMP}_jobs.txt
-: > "$JOB_IDS_FILE"
+: > "$JOB_IDS_FILE" || exit 1
 echo "===== $(date '+%F %T') seed $seed, $setting setting"
 # submit_or_echo NAME COMMAND...: a one-GPU job (GPUS=0: CPU), or with --dry_run the command.
 submit_or_echo() {
@@ -69,7 +69,7 @@ submit_or_echo() {
     if (( dry_run )); then
         echo "would submit $name${DEPENDENCY:+ ($DEPENDENCY)}: $*"
     else
-        NAME=$name "$RANGE/gpu.sh" "$@" || echo "Submitting $name failed" >&2
+        NAME=$name "$RANGE/gpu.sh" "$@" || { echo "Submitting $name failed" >&2; exit 1; }
     fi
 }
 job_ids() { echo "Job IDs: $(paste -sd' ' "$JOB_IDS_FILE")  (cancel all: scancel \$(cat $JOB_IDS_FILE))"; }
@@ -81,7 +81,8 @@ if ! skipped select; then
     (( ${#abbrs[@]} )) && select_opts+=(--methods "${abbrs[@]}")
     EVAL_CPUS=${SELECT_CPUS:-32} EVAL_MEM=${SELECT_MEM:-192G} EVAL_TIME=${SELECT_TIME:-1-00:00:00} \
         submit_or_echo "select_${selected}_s$seed" python select_data.py "${select_opts[@]}"
-    deps=$(paste -sd: "$JOB_IDS_FILE")
+    deps=$(paste -sd: "$JOB_IDS_FILE") || exit 1
+    (( dry_run )) || [[ -n $deps ]] || { echo "Missing selection job ID" >&2; exit 1; }
     # sbatch exports the environment, so the follow-up must not inherit these.
     DEPENDENCY=${deps:+afterok:$deps} GPUS=0 submit_or_echo "run_s$seed" \
         env -u DEPENDENCY -u GPUS -u NAME bash "$RANGE/run.sh" "${args[@]}" --skip select
@@ -99,7 +100,7 @@ if ! skipped base; then
     elif (( dry_run )); then
         echo "would submit: range/eval.sh ${missing[*]}"
     else
-        "$RANGE/eval.sh" "${missing[@]}" || echo "Submitting the base evaluations failed" >&2
+        "$RANGE/eval.sh" "${missing[@]}" || exit 1
     fi
 fi
 
@@ -107,7 +108,7 @@ if ! skipped train; then
     train_opts=("${setting_args[@]}" --models "${models[@]}" --eval)
     (( ${#abbrs[@]} )) && train_opts+=(--abbrs "${abbrs[@]}")
     (( dry_run )) && train_opts+=(--dry_run)
-    "$RANGE/train.sh" "${train_opts[@]}" || echo "Submitting train/eval failed" >&2
+    "$RANGE/train.sh" "${train_opts[@]}" || exit 1
 fi
 
 if ! skipped diversity; then
@@ -117,8 +118,8 @@ if ! skipped diversity; then
 fi
 
 if ! skipped post; then
-    deps=$(paste -sd: "$JOB_IDS_FILE")
+    deps=$(paste -sd: "$JOB_IDS_FILE") || exit 1
     DEPENDENCY=${deps:+afterany:$deps} GPUS=0 submit_or_echo "post_s$seed" bash \
-        "$RANGE/post.sh" "${setting_args[@]}"
+        "$RANGE/post.sh" "${setting_args[@]}" --models "${models[@]}"
 fi
 job_ids

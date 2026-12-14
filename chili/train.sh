@@ -48,8 +48,8 @@ while (( $# )); do
         *) echo "Unknown option: $1 (align.py options go after --)" >&2; exit 2 ;;
     esac
 done
+training_overrides "${align_args[@]}"
 setting_setup || exit 2
-settings=("${setting_args[@]}")
 
 read -ra groups <<< "${GPU_GROUPS:-0,1,2,3 4,5,6,7}"
 for group in "${groups[@]}"; do
@@ -61,29 +61,13 @@ for group in "${groups[@]}"; do
     fi
 done
 [[ -f $DS_CONFIG ]] || { echo "DeepSpeed config not found: $DS_CONFIG" >&2; exit 2; }
-# ZeRO-2 with gradient accumulation computes wrong gradients on DeepSpeed 0.17.6 to 0.19.5
-# (issues #7718, #8224); see range/train.sh.
-bad_zero2=$(python - "$DS_CONFIG" <<'EOF'
-import json, sys
-from importlib.metadata import version
-from packaging.version import Version
-stage = json.load(open(sys.argv[1])).get("zero_optimization", {}).get("stage")
-deepspeed = Version(version("deepspeed"))
-if stage == 2 and Version("0.17.6") <= deepspeed < Version("0.19.6"):
-    print(deepspeed)
-EOF
-) || exit 2
-if [[ -n $bad_zero2 ]]; then
-    echo "DeepSpeed $bad_zero2 computes wrong ZeRO-2 gradients with gradient accumulation" \
-         "(0.17.6 to 0.19.5); use DeepSpeed >= 0.19.6 (requirements.txt)." >&2
-    exit 2
-fi
+check_zero2 "$DS_CONFIG" || exit 2
 # Put first, so settings given after -- still win.
 align_args=(--deepspeed "$(realpath "$DS_CONFIG")" --per_device_train_batch_size "$MICRO_BATCH"
-            --effective_batch_size "$EFFECTIVE_BATCH" --learning_rate "$LEARNING_RATE"
-            "${settings[@]}" "${align_args[@]}")
+            --effective_batch_size "$EFFECTIVE_BATCH" --learning_rate "$LEARNING_RATE" --epochs "$epochs"
+            "${data_args[@]}" "${align_args[@]}")
 
-plan=(--ckpt_dir "$ckpt_dir" --results_dir "$results" "${settings[@]}")
+plan=(--ckpt_dir "$ckpt_dir" --results_dir "$results" "${data_args[@]}")
 (( ${#models[@]} )) && plan+=(--models "${models[@]}")
 (( ${#abbrs[@]} )) && plan+=(--abbrs "${abbrs[@]}")
 jobs_tsv=$(python "$SA_DIR/train_jobs.py" "${plan[@]}" -- "${align_args[@]}" \
@@ -159,8 +143,8 @@ fi
 
 if (( eval )); then
     # Re-plan: evaluate what is saved now (including checkpoints trained before this launch).
-    mapfile -t saved < <(python "$SA_DIR/train_jobs.py" "${plan[@]}" -- "${align_args[@]}" \
-        2>/dev/null | awk -F'\t' '$4 == "saved" { print $3 }')
+    planned=$(python "$SA_DIR/train_jobs.py" "${plan[@]}" -- "${align_args[@]}") || exit $?
+    mapfile -t saved < <(awk -F'\t' '$4 == "saved" { print $3 }' <<< "$planned")
     if (( ${#saved[@]} )); then
         delete=()
         (( DELETE_CKPTS )) && delete=(--delete)
