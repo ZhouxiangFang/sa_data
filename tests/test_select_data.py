@@ -436,6 +436,35 @@ class HybridTests(unittest.TestCase):
                 rows, [row for row in chosen if row in set(rows)])], minlength=clusters)
             np.testing.assert_array_equal(count(hybrid), count(baseline))
 
+    def test_knn_3_top2_hybrids(self):
+        initial = self.strata.initial(12, 43)
+        for tag, frac in (("2", 0.02), ("0.5", 0.005)):
+            for suffix, (second_cls, emb_kinds) in {
+                "random": (sd.RandomScore, {"pos"}),
+                "qdit": (sd.FacilityLocation, {"pos", "text"}),
+                "novelselect": (sd.NovelSelect, {"pos", "text"}),
+                "topic_vendi": (sd.Vendi, {"pos", "topic"}),
+            }.items():
+                name = f"knn_3_top{tag}_{suffix}"
+                with self.subTest(name=name), \
+                        mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as shortlist:
+                    self.assertEqual(sd.embeddings_of(name), emb_kinds)
+                    selected, scores, orders = sd.select(name, self.features, initial, 30,
+                                                         self.strata, 43, 20, DEVICE)
+                    self.assertEqual(len(set(selected)), 30)
+                    self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
+                    added = [score for score, order in zip(scores, orders) if order]
+                    self.assertTrue(np.isfinite(added).all())
+                    first, second, fraction = shortlist.call_args.args
+                    self.assertIsInstance(first.objective, sd.KnnCosine)
+                    inner = second.objective if isinstance(second, sd.Local) else second
+                    self.assertIsInstance(inner, second_cls)
+                    self.assertEqual(fraction, frac)
+                    # Deterministic repeat
+                    selected2, _, _ = sd.select(name, self.features, initial, 30,
+                                                self.strata, 43, 20, DEVICE)
+                    self.assertEqual(selected, selected2)
+
 
 class FeaturesTests(unittest.TestCase):
     def test_embeddings_need_their_original_prompt_index(self):

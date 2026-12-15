@@ -167,6 +167,7 @@ unless --overwrite.
 """
 
 import argparse
+import errno
 import inspect
 import json
 import math
@@ -179,7 +180,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from filelock import FileLock
+from filelock import FileLock, SoftFileLock
 from numba import get_num_threads, njit, prange, set_num_threads
 from scipy import sparse, stats
 from sklearn import preprocessing
@@ -236,6 +237,8 @@ EMBEDDING_VARIANTS = (tuple(name for name in EMBEDDING_METRICS if name not in ME
 # per stratum on the metrics' fresh pools of --candidates rows (see the module doc).
 SURFACES = {"knn_3": "syntactic_knn_cosine_3", "distinct_2": "lexical_distinct_2"}
 SHORTLIST_FRACTION = 0.1  # top10: the share of each pool the first objective keeps
+TOP2_FRACTION = 0.02      # top2: top 2% of each pool (100 of 5k candidates)
+TOP05_FRACTION = 0.005    # top0.5: top 0.5% of each pool (25 of 5k candidates)
 HYBRIDS = {
     **{f"kmeans_{key}": ("kmeans", "clusters", metric) for key, metric in SURFACES.items()},
     **{f"{semantic}_{mode}_{key}": (semantic, mode, metric)
@@ -243,7 +246,11 @@ HYBRIDS = {
        for mode in ("rank", "top10")},
     # The other way around: the surface metric shortlists, the semantic objective picks.
     **{f"{key}_top10_{semantic}": (semantic, "surface_top10", metric)
-       for key, metric in SURFACES.items() for semantic in ("novelselect", "qdit")}}
+       for key, metric in SURFACES.items() for semantic in ("novelselect", "qdit")},
+    # Tighter 2% and 0.5% shortlists on knn_3, then a secondary objective (or random control).
+    **{f"knn_3_top{tag}_{second}": (second, f"surface_top{tag}", "syntactic_knn_cosine_3")
+       for tag in ("2", "0.5")
+       for second in ("random", "qdit", "novelselect", "topic_vendi")}}
 # Pools drop the prompts of every test set, opt-in ones too.
 TEST_SETS = safety_test_datasets + extra_safety_test_datasets + overrefusal_test_datasets
 # Methods that fill each stratum on its own (a metric scores each group of strata together).
@@ -402,9 +409,34 @@ def merged_rules(tokenizer, max_length):
     return json.loads(json.dumps(rules))
 
 
+class PortableFileLock:
+    """FileLock that falls back to SoftFileLock when a filesystem rejects flock (e.g. DVS Errno 524)."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self._lock = None
+
+    def __enter__(self):
+        lock = FileLock(self.path)
+        try:
+            lock.acquire()
+        except OSError as exc:
+            if exc.errno not in (524, errno.ENOSYS, errno.EOPNOTSUPP):
+                raise
+            lock = SoftFileLock(f"{self.path}.soft")
+            lock.acquire()
+        self._lock = lock
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._lock is not None:
+            self._lock.release()
+            self._lock = None
+
+
 def load_merged(tokenizer, max_length):
     MERGED_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(MERGED_FILE) + ".lock"):
+    with PortableFileLock(str(MERGED_FILE) + ".lock"):
         return _merged_pool(tokenizer, max_length)
 
 
@@ -560,7 +592,7 @@ class Features:
         self.prepared = set()
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.lock = FileLock(str(self.cache_dir / "features.lock"))
+        self.lock = PortableFileLock(self.cache_dir / "features.lock")
         # Prompt indices are permanent. Serialize read/append/publish, then release the
         # lock before selection so readers can work on any immutable prefix.
         with self.lock:
@@ -1180,6 +1212,19 @@ class Local:
         return self.objective.scores(np.searchsorted(self.rows, np.asarray(rows)))
 
 
+class RandomScore:
+    """Uniform random score in [0, 1) per candidate (a shortlist control)."""
+
+    def __init__(self, rng):
+        self.rng = rng
+
+    def add(self, i):
+        pass
+
+    def scores(self, rows):
+        return self.rng.random(len(rows))
+
+
 class Shortlist:
     """Score: the second objective's, for the candidates the first objective ranks in the top
     `fraction` of the pool (at least one; ties: the lower row, an undefined score last); the
@@ -1460,11 +1505,11 @@ def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, ca
     """A HYBRIDS method on one stratum (`rows`: its pool rows, sorted; `initial`: pool rows):
     the rows, and per row the surface metric on the stratum's subset (its initial rows' value,
     then after each added row); for rank, nan then each added row's mean percentile rank; for
-    surface_top10, nan then each added row's semantic score."""
+    surface_top10 / surface_top2, nan then each added row's secondary score."""
     semantic, mode, surface = HYBRIDS[method]
-    x = features.embeddings("text", rows)
     objective, reference = build_objective(surface, features, quota, seed, device, rows)
     if mode == "clusters":
+        x = features.embeddings("text", rows)
         # The kmeans baseline's clusters and rows per cluster (each cluster a quota of its own).
         clusters = min(max(1, quota // cd.EXAMPLES_PER_CLUSTER), len(rows))
         labels = KMeans(n_clusters=clusters, n_init=10, random_state=seed).fit_predict(x)
@@ -1474,17 +1519,26 @@ def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, ca
             [np.random.default_rng((seed, stratum, cluster)) for cluster in range(clusters)],
             candidates, label=label)
     else:
-        base = Local(FacilityLocation(x, device) if semantic == "qdit"
-                     else NovelSelect(x, quota, device, getattr(features, "cache_dir", None)), rows)
+        if semantic == "random":
+            base = RandomScore(np.random.default_rng((seed, stratum, 1)))
+        elif semantic == "topic_vendi":
+            base = Local(Vendi(features.embeddings("topic", rows)), rows)
+        else:
+            x = features.embeddings("text", rows)
+            base = Local(FacilityLocation(x, device) if semantic == "qdit"
+                         else NovelSelect(x, quota, device, getattr(features, "cache_dir", None)),
+                         rows)
         combined = {"rank": lambda: RankMean([base, objective]),
                     "top10": lambda: Shortlist(base, objective, SHORTLIST_FRACTION),
-                    "surface_top10": lambda: Shortlist(objective, base, SHORTLIST_FRACTION)}[mode]()
+                    "surface_top10": lambda: Shortlist(objective, base, SHORTLIST_FRACTION),
+                    "surface_top2": lambda: Shortlist(objective, base, TOP2_FRACTION),
+                    "surface_top0.5": lambda: Shortlist(objective, base, TOP05_FRACTION)}[mode]()
         selected, added = greedy_select(combined, initial, [rows], [quota], [rng], candidates,
                                         label=label)
         del base, combined
     first, last = reference(initial), reference(selected)
     print(f"  {label}: {surface} {first:.6f} -> {last:.6f}", flush=True)
-    if mode in ("rank", "surface_top10"):
+    if mode in ("rank", "surface_top10", "surface_top2", "surface_top0.5"):
         return selected, [math.nan] * len(initial) + added
     if added and not math.isclose(added[-1], last, rel_tol=1e-6, abs_tol=1e-9):
         raise SystemExit(f"{label}: final score {added[-1]!r} differs from {surface} on the "
@@ -1552,7 +1606,11 @@ def embeddings_of(method):
     if method in COMBINED:
         return set().union(*map(embeddings_of, COMBINED[method]))
     if method in HYBRIDS:
-        return {"text"} | embeddings_of(HYBRIDS[method][2])
+        second, _, surface = HYBRIDS[method]
+        extra = (set() if second == "random"
+                 else {"topic"} if second == "topic_vendi"
+                 else {"text"})
+        return extra | embeddings_of(surface)
     if method in EMBEDDING_METRICS:
         return {EMBEDDING_METRICS[method][0]}
     if method in EMBEDDING_BASELINES:
@@ -1762,7 +1820,7 @@ def main():
     folder = selection.csv(args.seed, "", args.num_harmful).parent
     folder.mkdir(parents=True, exist_ok=True)
     # A control and its reference must see one consistent generation of subsets.
-    with FileLock(str(folder / f".selection_{args.num_harmful}.lock")):
+    with PortableFileLock(folder / f".selection_{args.num_harmful}.lock"):
         run_selection(args, selection, parser, device)
 
 
