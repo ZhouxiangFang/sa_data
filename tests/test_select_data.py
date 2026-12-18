@@ -393,7 +393,7 @@ class HybridTests(unittest.TestCase):
         for name in sample:
             _, mode, surface = sd.HYBRIDS[name]
             with self.subTest(name=name), \
-                    mock.patch.object(sd.cd, "EXAMPLES_PER_CLUSTER", 5), \
+                    mock.patch.object(sd, "KMEANS_CLUSTERS", 3), \
                     mock.patch.object(sd, "build_objective", wraps=sd.build_objective) as spy, \
                     mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as shortlist:
                 selected, scores, orders = sd.select(name, self.features, initial, 30,
@@ -421,7 +421,7 @@ class HybridTests(unittest.TestCase):
 
     def test_kmeans_hybrid_keeps_the_kmeans_baselines_rows_per_cluster(self):
         initial = self.strata.initial(12, 43)
-        with mock.patch.object(sd.cd, "EXAMPLES_PER_CLUSTER", 5):
+        with mock.patch.object(sd, "KMEANS_CLUSTERS", 3):
             baseline = sd.select("kmeans", self.features, initial, 30, self.strata, 43, None,
                                  DEVICE)[0]
             hybrid = sd.select("kmeans_knn_3", self.features, initial, 30, self.strata, 43, 20,
@@ -429,7 +429,7 @@ class HybridTests(unittest.TestCase):
         self.assertNotEqual(sorted(baseline), sorted(hybrid))
         for stratum, quota in enumerate(self.strata.quotas(30)):
             rows = self.strata.rows(stratum)
-            clusters = max(1, quota // 5)
+            clusters = min(3, quota, len(rows))
             labels = sd.KMeans(n_clusters=clusters, n_init=10, random_state=43).fit_predict(
                 self.features.x[rows])
             count = lambda chosen: np.bincount(labels[np.searchsorted(
@@ -444,6 +444,9 @@ class HybridTests(unittest.TestCase):
                 "qdit": (sd.FacilityLocation, {"pos", "text"}),
                 "novelselect": (sd.NovelSelect, {"pos", "text"}),
                 "topic_vendi": (sd.Vendi, {"pos", "topic"}),
+                "semantic_vendi": (sd.Vendi, {"pos", "text"}),
+                "topic_adj_merged_vendi": (sd.Vendi, {"pos", "topic_adj_merged"}),
+                "topic_adj_unmerged_vendi": (sd.Vendi, {"pos", "topic_adj_unmerged"}),
             }.items():
                 name = f"knn_3_top{tag}_{suffix}"
                 with self.subTest(name=name), \

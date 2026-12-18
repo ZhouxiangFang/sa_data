@@ -239,6 +239,7 @@ SURFACES = {"knn_3": "syntactic_knn_cosine_3", "distinct_2": "lexical_distinct_2
 SHORTLIST_FRACTION = 0.1  # top10: the share of each pool the first objective keeps
 TOP2_FRACTION = 0.02      # top2: top 2% of each pool (100 of 5k candidates)
 TOP05_FRACTION = 0.005    # top0.5: top 0.5% of each pool (25 of 5k candidates)
+KMEANS_CLUSTERS = 10      # fixed clusters per stratum for the kmeans baseline & kmeans hybrids
 HYBRIDS = {
     **{f"kmeans_{key}": ("kmeans", "clusters", metric) for key, metric in SURFACES.items()},
     **{f"{semantic}_{mode}_{key}": (semantic, mode, metric)
@@ -250,7 +251,8 @@ HYBRIDS = {
     # Tighter 2% and 0.5% shortlists on knn_3, then a secondary objective (or random control).
     **{f"knn_3_top{tag}_{second}": (second, f"surface_top{tag}", "syntactic_knn_cosine_3")
        for tag in ("2", "0.5")
-       for second in ("random", "qdit", "novelselect", "topic_vendi")}}
+       for second in ("random", "qdit", "novelselect", "topic_vendi", "semantic_vendi",
+                      "topic_adj_merged_vendi", "topic_adj_unmerged_vendi")}}
 # Pools drop the prompts of every test set, opt-in ones too.
 TEST_SETS = safety_test_datasets + extra_safety_test_datasets + overrefusal_test_datasets
 # Methods that fill each stratum on its own (a metric scores each group of strata together).
@@ -662,8 +664,18 @@ class Features:
             print(f"Masking {size - starts['topic']:,} prompts to their topic...", flush=True)
             topic = cd.topic_from_tags(prompts[starts["topic"]:],
                                        [text.split() for text in tags[starts["topic"]:]])
+        topic_adj = {}
+        for kind, merge in (("topic_adj_merged", True), ("topic_adj_unmerged", False)):
+            if kind in starts:
+                print(f"Masking {size - starts[kind]:,} prompts to {kind}...", flush=True)
+                topic_adj[kind] = cd.topic_adj_from_tags(
+                    prompts[starts[kind]:],
+                    [text.split() for text in tags[starts[kind]:]],
+                    merge_masks=merge,
+                )
         missing = {kind: (prompts[start:] if kind == "text" else tags[start:] if kind == "pos"
                           else topic if kind == "topic"
+                          else topic_adj[kind] if kind in topic_adj
                           else [strings[kind.removeprefix("mixed_")]
                                 for strings in mixed[start - first:]])
                    for kind, start in starts.items()}
@@ -1458,7 +1470,7 @@ def select_baseline(name, x, initial, quota, seed, rng, device, label=None, cach
     if name == "repr_filter":
         return repr_filter(x, initial, quota, rng)
     if name == "kmeans":
-        return kmeans_select(x, initial, quota, max(1, quota // cd.EXAMPLES_PER_CLUSTER), seed,
+        return kmeans_select(x, initial, quota, min(KMEANS_CLUSTERS, quota, len(x)), seed,
                              rng)
     objective = {"qdit": lambda: FacilityLocation(x, device),
                  "kcenter_greedy": lambda: KCenterGreedy(x, device),
@@ -1511,7 +1523,7 @@ def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, ca
     if mode == "clusters":
         x = features.embeddings("text", rows)
         # The kmeans baseline's clusters and rows per cluster (each cluster a quota of its own).
-        clusters = min(max(1, quota // cd.EXAMPLES_PER_CLUSTER), len(rows))
+        clusters = min(KMEANS_CLUSTERS, quota, len(rows))
         labels = KMeans(n_clusters=clusters, n_init=10, random_state=seed).fit_predict(x)
         quotas = cluster_quotas(labels, np.searchsorted(rows, initial), quota, clusters)
         selected, added = greedy_select(
@@ -1523,6 +1535,12 @@ def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, ca
             base = RandomScore(np.random.default_rng((seed, stratum, 1)))
         elif semantic == "topic_vendi":
             base = Local(Vendi(features.embeddings("topic", rows)), rows)
+        elif semantic == "topic_adj_merged_vendi":
+            base = Local(Vendi(features.embeddings("topic_adj_merged", rows)), rows)
+        elif semantic == "topic_adj_unmerged_vendi":
+            base = Local(Vendi(features.embeddings("topic_adj_unmerged", rows)), rows)
+        elif semantic == "semantic_vendi":
+            base = Local(Vendi(features.embeddings("text", rows)), rows)
         else:
             x = features.embeddings("text", rows)
             base = Local(FacilityLocation(x, device) if semantic == "qdit"
@@ -1609,6 +1627,8 @@ def embeddings_of(method):
         second, _, surface = HYBRIDS[method]
         extra = (set() if second == "random"
                  else {"topic"} if second == "topic_vendi"
+                 else {"topic_adj_merged"} if second == "topic_adj_merged_vendi"
+                 else {"topic_adj_unmerged"} if second == "topic_adj_unmerged_vendi"
                  else {"text"})
         return extra | embeddings_of(surface)
     if method in EMBEDDING_METRICS:

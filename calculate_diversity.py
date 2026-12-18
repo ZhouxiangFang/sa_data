@@ -112,6 +112,7 @@ MIXED_MASKS = {"weak": ("NOUN", "PROPN", "NUM"),
 # TOPIC_MASK. Without the parser, be, have and do are AUX (see tag_texts), so masked; symbols
 # (SYM: $, %, +) are not punctuation, so masked.
 TOPIC_CLASSES = ("NOUN", "PROPN", "VERB", "PUNCT")
+TOPIC_ADJ_CLASSES = ("NOUN", "PROPN", "VERB", "ADJ")
 TOPIC_MASK = "[mask]"
 # The metrics computed on every embedding: the prompts' (text), the POS strings' (pos), each
 # mask's mixed strings' (mixed_<mask>) and the topic strings' (topic).
@@ -403,6 +404,20 @@ def topic_text(tokens):
                    + token.whitespace_ for token in tokens)
 
 
+def topic_adj_text(tokens, merge_masks=False):
+    """Like topic_text, but drops PUNCT and adds ADJ (preserving original capitalization).
+    With merge_masks=True, consecutive masked tokens collapse into a single TOPIC_MASK."""
+    out = []
+    for token in tokens:
+        if token.is_space or token.pos_ == "SPACE" or token.pos_ == "PUNCT" or token.is_punct:
+            continue
+        if token.pos_ in TOPIC_ADJ_CLASSES:
+            out.append(token.text)
+        elif not merge_masks or not out or out[-1] != TOPIC_MASK:
+            out.append(TOPIC_MASK)
+    return " ".join(out) if out else TOPIC_MASK
+
+
 def tag_texts(texts, num_proc=4, mixed=True):
     """{text: (POS tags, lowercased words without punctuation or spaces, {mask: mixed string})},
     tagged by TAGGER on the GPU in one process (without a GPU, in num_proc processes), shortest
@@ -458,6 +473,11 @@ def mixed_from_tags(texts, tags):
 def topic_from_tags(texts, tags):
     """[topic string] of texts from their POS tags (topic_text)."""
     return [topic_text(doc) for doc in docs_from_tags(texts, tags)]
+
+
+def topic_adj_from_tags(texts, tags, merge_masks=False):
+    """[topic_adj string] of texts from their POS tags (topic_adj_text)."""
+    return [topic_adj_text(doc, merge_masks=merge_masks) for doc in docs_from_tags(texts, tags)]
 
 
 def load_embedder(model_id, dtype=EMBED_DTYPE):
