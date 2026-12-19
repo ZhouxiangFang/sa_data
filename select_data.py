@@ -182,13 +182,13 @@ import pandas as pd
 import torch
 from filelock import FileLock, SoftFileLock
 from numba import get_num_threads, njit, prange, set_num_threads
-from scipy import sparse, stats
+from scipy import sparse
 from sklearn import preprocessing
 from sklearn.cluster import KMeans
 
 import calculate_diversity as cd
 from helper import (DEFAULT_BASELINES, DEFAULT_MAX_LENGTH, DEFAULT_NUM_HARMFUL, DEFAULT_OBJECTIVES,
-                    DEFAULT_SEED, MIN_PROMPT_WORDS,
+                    DEFAULT_PROPOSED, DEFAULT_SEED, MIN_PROMPT_WORDS,
                     SAMPLES_DIR, SELECTION_DATASETS, SHORT_DATASETS, UNNATURAL_DATASETS,
                     add_pool_argument, add_selection_arguments, clean_pairs, eligible_rows,
                     extra_safety_test_datasets, load_dataset, load_test_set, load_train,
@@ -196,11 +196,8 @@ from helper import (DEFAULT_BASELINES, DEFAULT_MAX_LENGTH, DEFAULT_NUM_HARMFUL, 
                     overrefusal_test_datasets, pool_tag, prompt_lengths, safety_test_datasets,
                     sample_digest, selection_from_args, short_prompt)
 
-METRICS = tuple(metric.rstrip("↑↓") for metric in cd.SELECTION_METRICS)
-# Metrics selected together, by the mean of their percentile ranks among each step's candidates.
-COMBINED = {"combined_distinct_2_knn_3": ("lexical_distinct_2", "syntactic_knn_cosine_3"),
-            "combined_distinct_2_knn_1": ("lexical_distinct_2", "syntactic_knn_cosine_1")}
-BASELINES = ("random", "qdit", "kcenter_greedy", "novelselect", "repr_filter", "kmeans")
+METRICS = DEFAULT_OBJECTIVES
+BASELINES = ("random", "qdit", "kcenter_greedy", "novelselect", "kmeans")
 # The greedy baselines on the metrics' candidate pools, a fresh draw of POOLED_SIZE rows of the
 # stratum per step (the default --candidates), instead of the whole stratum; they replace the
 # whole-stratum versions in the default --methods.
@@ -208,57 +205,30 @@ POOLED_SIZE = 5000
 POOLED_BASELINES = {f"{name}_{POOLED_SIZE // 1000}k": name
                     for name in ("qdit", "kcenter_greedy", "novelselect")}
 BASELINES += tuple(POOLED_BASELINES)
-# Metrics not in the default --methods (since 2026-12-08), run only when --methods names them.
-OPTIONAL_METRICS = ("semantic_cluster_inertia", "syntactic_self_bleu_4", "syntactic_distinct_6",
-                    "syntactic_pos_vendi", "syntactic_knn_cosine_1")
-# The combined methods are not in it either (since 2026-12-08).
-DEFAULT_METHODS = DEFAULT_OBJECTIVES + DEFAULT_BASELINES
+DEFAULT_METHODS = DEFAULT_OBJECTIVES + DEFAULT_PROPOSED + DEFAULT_BASELINES
 # Controls: random rows with the prompt lengths of a metric's subset (not in the defaults).
-LENGTH_MATCHED = {f"length_matched_{method}": method for method in METRICS + tuple(COMBINED)}
-# Embeddings: calculate_diversity's (the prompts: text, their POS strings: pos, the mixed strings
-# of each mask: mixed_<mask>, and topic, the prompts with every word but the nouns and verbs
-# masked, calculate_diversity.topic_text; semantic: it keeps the words' meaning, no syntax).
-EMBEDDING_COLUMNS = cd.EMBEDDING_COLUMNS
-EMBEDDINGS = tuple(EMBEDDING_COLUMNS)
+LENGTH_MATCHED = {f"length_matched_{method}": method for method in METRICS}
 EMBEDDING_FILES = {"text": "semantic", "pos": "syntactic"}  # cache files: by metric class
-# Every embedding metric on every embedding, named as calculate_diversity's column:
-# (embedding, stat). NovelSum's greedy selector is the novelselect baselines.
-EMBEDDING_METRICS = {column.rstrip("↑"): (embedding, stat)
-                     for embedding, columns in EMBEDDING_COLUMNS.items()
-                     for stat, column in columns.items() if stat != "novelsum"}
-# Every baseline but random on each other embedding: (baseline, embedding).
-EMBEDDING_BASELINES = {f"{baseline}_{embedding}": (baseline, embedding)
-                       for baseline in BASELINES if baseline != "random"
-                       for embedding in EMBEDDINGS if embedding != "text"}
-# The embedding variants (an ablation, selected by name only).
-EMBEDDING_VARIANTS = (tuple(name for name in EMBEDDING_METRICS if name not in METRICS)
-                      + tuple(EMBEDDING_BASELINES))
-# Hybrids (an ablation, selected by name only): a semantic baseline and a surface metric together,
-# per stratum on the metrics' fresh pools of --candidates rows (see the module doc).
-SURFACES = {"knn_3": "syntactic_knn_cosine_3", "distinct_2": "lexical_distinct_2"}
-SHORTLIST_FRACTION = 0.1  # top10: the share of each pool the first objective keeps
-TOP2_FRACTION = 0.02      # top2: top 2% of each pool (100 of 5k candidates)
+EMBEDDING_METRICS = {
+    "semantic_vendi": ("text", "vendi"),
+    "semantic_distsum_cosine": ("text", "distsum_cosine"),
+    "syntactic_knn_cosine_3": ("pos", "knn_cosine_3"),
+}
 TOP05_FRACTION = 0.005    # top0.5: top 0.5% of each pool (25 of 5k candidates)
-KMEANS_CLUSTERS = 10      # fixed clusters per stratum for the kmeans baseline & kmeans hybrids
+KMEANS_CLUSTERS = 10      # fixed clusters per stratum for the kmeans baseline
+# Two-stage hybrids: top-0.5% shortlist on syntactic_knn_cosine_3, then secondary objective.
 HYBRIDS = {
-    **{f"kmeans_{key}": ("kmeans", "clusters", metric) for key, metric in SURFACES.items()},
-    **{f"{semantic}_{mode}_{key}": (semantic, mode, metric)
-       for key, metric in SURFACES.items() for semantic in ("novelselect", "qdit")
-       for mode in ("rank", "top10")},
-    # The other way around: the surface metric shortlists, the semantic objective picks.
-    **{f"{key}_top10_{semantic}": (semantic, "surface_top10", metric)
-       for key, metric in SURFACES.items() for semantic in ("novelselect", "qdit")},
-    # Tighter 2% and 0.5% shortlists on knn_3, then a secondary objective (or random control).
-    **{f"knn_3_top{tag}_{second}": (second, f"surface_top{tag}", "syntactic_knn_cosine_3")
-       for tag in ("2", "0.5")
-       for second in ("random", "qdit", "novelselect", "topic_vendi", "semantic_vendi",
-                      "topic_adj_merged_vendi", "topic_adj_unmerged_vendi")}}
+    "knn_3_top0.5_semantic_vendi": ("semantic_vendi", "syntactic_knn_cosine_3"),
+    "knn_3_top0.5_topic_adj_merged_vendi": ("topic_adj_merged_vendi", "syntactic_knn_cosine_3"),
+    "knn_3_top0.5_random": ("random", "syntactic_knn_cosine_3"),
+}
 # Pools drop the prompts of every test set, opt-in ones too.
 TEST_SETS = safety_test_datasets + extra_safety_test_datasets + overrefusal_test_datasets
 # Methods that fill each stratum on its own (a metric scores each group of strata together).
-PER_STRATUM = frozenset(BASELINES) | frozenset(EMBEDDING_BASELINES) | frozenset(HYBRIDS)
+PER_STRATUM = frozenset(BASELINES) | frozenset(HYBRIDS)
 EMBEDDER = "Qwen/Qwen3-Embedding-0.6B"
-INIT_FRACTION = 0.1  # the default --init_size: this share of the subset (--num_harmful)
+DEFAULT_INIT_SIZE = 10  # default --init_size across datasets and subset sizes
+INIT_FRACTION = 0.1     # --init_size share for nemotron with --length_bins (and legacy manifests)
 RESPONSE_SEPARATOR = "\n\n"  # between the prompt and the response (--with_response)
 # Nemotron prompt sources: Aegis v2 (human-written) and sdg_sscr (synthetic requests in six
 # extreme-harm categories, the card's sdg_sensitive_categories) are plain requests; sdg_jailbreaks
@@ -592,6 +562,9 @@ class Features:
     def __init__(self, prompts, cache_dir, num_proc):
         self.counts = {}
         self.prepared = set()
+        self._embeddings = {}
+        self._tags = None
+        self._words = None
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.lock = PortableFileLock(self.cache_dir / "features.lock")
@@ -602,11 +575,22 @@ class Features:
         self.cached = cached
         index = dict(zip(cached["prompt"], range(len(cached))))
         self.rows = np.asarray([index[prompt] for prompt in prompts])
-        self.tags = [text.split() for text in cached["tags"].to_numpy()[self.rows]]
-        self.words = [text.split() for text in cached["words"].to_numpy()[self.rows]]
-        untagged = sum(not tags for tags in self.tags)
+        raw_tags = cached["tags"].to_numpy()[self.rows]
+        untagged = sum(not text or not text.strip() for text in raw_tags)
         if untagged:
             raise SystemExit(f"{untagged} prompts have no POS tags; the metrics cannot score them")
+
+    @property
+    def tags(self):
+        if self._tags is None:
+            self._tags = [text.split() for text in self.cached["tags"].to_numpy()[self.rows]]
+        return self._tags
+
+    @property
+    def words(self):
+        if self._words is None:
+            self._words = [text.split() for text in self.cached["words"].to_numpy()[self.rows]]
+        return self._words
 
     def _append_texts(self, prompts, num_proc):
         path = self.cache_dir / "texts.parquet"
@@ -653,31 +637,14 @@ class Features:
         if not starts:
             return
         prompts, tags = self.cached["prompt"].tolist(), self.cached["tags"].tolist()
-        first = min((start for kind, start in starts.items() if kind.startswith("mixed_")),
-                    default=size)
-        mixed = []
-        if first < size:
-            print(f"Masking {size - first:,} prompts by their tags...", flush=True)
-            mixed = cd.mixed_from_tags(prompts[first:], [text.split() for text in tags[first:]])
-        topic = []
-        if "topic" in starts:
-            print(f"Masking {size - starts['topic']:,} prompts to their topic...", flush=True)
-            topic = cd.topic_from_tags(prompts[starts["topic"]:],
-                                       [text.split() for text in tags[starts["topic"]:]])
-        topic_adj = {}
-        for kind, merge in (("topic_adj_merged", True), ("topic_adj_unmerged", False)):
-            if kind in starts:
-                print(f"Masking {size - starts[kind]:,} prompts to {kind}...", flush=True)
-                topic_adj[kind] = cd.topic_adj_from_tags(
-                    prompts[starts[kind]:],
-                    [text.split() for text in tags[starts[kind]:]],
-                    merge_masks=merge,
-                )
-        missing = {kind: (prompts[start:] if kind == "text" else tags[start:] if kind == "pos"
-                          else topic if kind == "topic"
-                          else topic_adj[kind] if kind in topic_adj
-                          else [strings[kind.removeprefix("mixed_")]
-                                for strings in mixed[start - first:]])
+        topic_adj = []
+        if "topic_adj_merged" in starts:
+            start = starts["topic_adj_merged"]
+            print(f"Masking {size - start:,} prompts to topic_adj_merged...", flush=True)
+            topic_adj = cd.topic_adj_from_tags(
+                prompts[start:], [text.split() for text in tags[start:]], merge_masks=True)
+        missing = {kind: (prompts[start:] if kind == "text"
+                          else tags[start:] if kind == "pos" else topic_adj)
                    for kind, start in starts.items()}
         texts = list(dict.fromkeys(text for strings in missing.values() for text in strings))
         print(f"Embedding {len(texts):,} distinct strings ({', '.join(missing)}) with "
@@ -696,10 +663,13 @@ class Features:
             torch.cuda.empty_cache()
 
     def embeddings(self, kind, rows=slice(None)):
-        """Load and normalize only the requested pool rows, in their given order."""
-        self.prepare([kind])
-        cached = np.load(self.path(kind), mmap_mode="r")
-        return preprocessing.normalize(cached[self.rows[rows]].astype(np.float64), copy=False)
+        """Load, normalize and cache the pool's embeddings, returning the requested rows."""
+        if kind not in self._embeddings:
+            self.prepare([kind])
+            cached = np.load(self.path(kind), mmap_mode="r")
+            self._embeddings[kind] = preprocessing.normalize(
+                cached[self.rows].astype(np.float64), copy=False)
+        return self._embeddings[kind][rows]
 
 
 def tensor(array, device, dtype=torch.float64):
@@ -728,131 +698,49 @@ class DistSum:
 
 
 class KnnCosine:
-    """Mean cosine distance to the k nearest other members."""
+    """Mean cosine distance to the k nearest other members (maintained incrementally)."""
 
     def __init__(self, x, k, device):
-        self.x, self.k, self.members = tensor(x, device), k, []
+        self.x, self.k, self.device = tensor(x, device), k, device
+        self.cap, self.n = 256, 0
+        self.member_x = torch.empty((self.cap, self.x.shape[1]), dtype=torch.float64, device=device)
+        self.nearest = torch.full((self.cap, k), math.inf, dtype=torch.float64, device=device)
+
+    def _grow(self):
+        new_cap = self.cap * 2
+        member_x = torch.empty((new_cap, self.x.shape[1]), dtype=torch.float64, device=self.device)
+        member_x[:self.cap] = self.member_x
+        nearest = torch.full((new_cap, self.k), math.inf, dtype=torch.float64, device=self.device)
+        nearest[:self.cap] = self.nearest
+        self.member_x, self.nearest, self.cap = member_x, nearest, new_cap
 
     def add(self, i):
-        self.members.append(i)
+        if self.n == self.cap:
+            self._grow()
+        vec = self.x[i]
+        if self.n:
+            n = self.n
+            distances = (1 - self.member_x[:n] @ vec).clamp_(min=0)
+            current = self.nearest[:n]
+            improved = distances < current[:, -1]
+            if improved.any():
+                merged = torch.cat([current[improved], distances[improved].unsqueeze(1)], dim=1)
+                current[improved] = merged.topk(self.k, dim=1, largest=False).values
+            if n >= self.k:
+                self.nearest[n] = distances.topk(self.k, largest=False).values
+            else:
+                self.nearest[n, :n] = distances.sort().values
+        self.member_x[self.n] = vec
+        self.n += 1
 
     def scores(self, rows):
-        members = self.x[self.members]
-        among = (1 - members @ members.T).clamp_(min=0)
-        among.fill_diagonal_(math.inf)
-        nearest = among.topk(self.k, dim=1, largest=False).values
+        members = self.member_x[:self.n]
+        nearest = self.nearest[:self.n]
         distances = (1 - self.x[rows] @ members.T).clamp_(min=0)
         # A candidate closer than a member's k-th neighbor replaces that neighbor.
         saved = (nearest[:, -1].unsqueeze(0) - distances).clamp_(min=0).sum(dim=1)
         own = distances.topk(self.k, dim=1, largest=False).values.sum(dim=1)
-        return (nearest.sum() - saved + own) / ((len(self.members) + 1) * self.k)
-
-
-class ClusterInertia:
-    """k-means inertia, each candidate refit by Lloyd's iterations from the subset's solution.
-
-    Each step keeps the best solution found for the subset (the previous one refined, or a
-    fresh fit as calculate_diversity runs it); a candidate's score is the inertia Lloyd's
-    iterations reach from it with the candidate added, so it can be slightly below a fresh fit.
-    """
-
-    def __init__(self, x, n_clusters, seed, device, block=4096):
-        self.x = tensor(x, device)
-        self.norms = (self.x * self.x).sum(dim=1)
-        self.k, self.seed, self.block = n_clusters, seed, block
-        self.members, self.centroids, self.inertia, self.stale = [], None, None, False
-
-    def add(self, i):
-        self.members.append(i)
-        self.stale = True
-
-    def lloyd(self, points, centroids):
-        """Iterate to a fixed assignment; an emptied cluster keeps its centroid."""
-        norms = (points * points).sum(dim=1, keepdim=True)
-        assignment = None
-        for _ in range(300):
-            distances = norms - 2 * points @ centroids.T + (centroids * centroids).sum(dim=1)
-            closest = distances.argmin(dim=1)
-            if assignment is not None and torch.equal(closest, assignment):
-                break
-            assignment = closest
-            member = torch.nn.functional.one_hot(assignment, self.k).double()
-            counts = member.sum(dim=0).unsqueeze(1)
-            centroids = torch.where(counts > 0, member.T @ points / counts.clamp(min=1), centroids)
-        return centroids, float(distances.gather(1, assignment.unsqueeze(1)).sum())
-
-    def value(self):
-        if self.stale:
-            points = self.x[self.members]
-            fresh = KMeans(n_clusters=self.k, n_init=10, random_state=self.seed).fit(
-                points.cpu().numpy())
-            solutions = [self.lloyd(points, torch.from_numpy(fresh.cluster_centers_).to(points))]
-            if self.centroids is not None:
-                solutions.append(self.lloyd(points, self.centroids))
-            self.centroids, self.inertia = min(solutions, key=lambda solution: solution[1])
-            self.stale = False
-        return self.inertia
-
-    def scores(self, rows):
-        self.value()
-        return torch.cat([self.score_block(rows[start:start + self.block])
-                          for start in range(0, len(rows), self.block)])
-
-    def score_block(self, candidates):
-        k, x, x_norms = self.k, self.x[candidates], self.norms[candidates]
-        points, point_norms = self.x[self.members], self.norms[self.members]
-        centroids = self.centroids
-        centroid_norms = (centroids * centroids).sum(dim=1)
-        base = point_norms.unsqueeze(1) - 2 * points @ centroids.T + centroid_norms
-        base_assignment = base.argmin(dim=1)
-        member = torch.nn.functional.one_hot(base_assignment, k).double()
-        count = len(candidates)
-        rows = torch.arange(count, device=x.device)
-        # Per candidate: member-to-centroid distances, assignments, cluster sums and sizes.
-        distances = base.unsqueeze(0).repeat(count, 1, 1)
-        assignment = base_assignment.unsqueeze(0).repeat(count, 1)
-        sums = (member.T @ points).unsqueeze(0).repeat(count, 1, 1)
-        sizes = member.sum(dim=0).unsqueeze(0).repeat(count, 1)
-        own_distances = x_norms.unsqueeze(1) - 2 * x @ centroids.T + centroid_norms
-        own = own_distances.argmin(dim=1)
-        sums[rows, own] += x
-        sizes[rows, own] += 1
-        changed = rows * k + own  # (candidate, cluster) pairs whose centroid moved
-        for _ in range(300):
-            row, cluster = changed // k, changed % k
-            filled = sizes[row, cluster] > 0
-            row, cluster = row[filled], cluster[filled]
-            moved = sums[row, cluster] / sizes[row, cluster].unsqueeze(1)
-            moved_norms = (moved * moved).sum(dim=1)
-            distances[row, :, cluster] = (point_norms.unsqueeze(0) - 2 * moved @ points.T
-                                          + moved_norms.unsqueeze(1))
-            own_distances[row, cluster] = (x_norms[row] - 2 * (x[row] * moved).sum(dim=1)
-                                           + moved_norms)
-            active = torch.unique(row)
-            closest = distances[active].argmin(dim=2)
-            switch = (closest != assignment[active]).nonzero()
-            switch_row, switch_point = active[switch[:, 0]], switch[:, 1]
-            old, new = assignment[switch_row, switch_point], closest[switch[:, 0], switch[:, 1]]
-            own_closest = own_distances[active].argmin(dim=1)
-            own_switch = own_closest != own[active]
-            own_row, own_new = active[own_switch], own_closest[own_switch]
-            own_old = own[own_row]
-            for rows_, clusters, vectors, sign in (
-                    (switch_row, old, points[switch_point], -1),
-                    (switch_row, new, points[switch_point], 1),
-                    (own_row, own_old, x[own_row], -1), (own_row, own_new, x[own_row], 1)):
-                sums.index_put_((rows_, clusters), sign * vectors, accumulate=True)
-                sizes.index_put_((rows_, clusters),
-                                 torch.full_like(clusters, sign, dtype=sizes.dtype),
-                                 accumulate=True)
-            assignment[switch_row, switch_point] = new
-            own[own_row] = own_new
-            changed = torch.unique(torch.cat([switch_row * k + old, switch_row * k + new,
-                                              own_row * k + own_old, own_row * k + own_new]))
-            if not len(changed):
-                break
-        return (distances.gather(2, assignment.unsqueeze(2)).sum(dim=(1, 2))
-                + own_distances.gather(1, own.unsqueeze(1)).squeeze(1))
+        return (nearest.sum() - saved + own) / ((self.n + 1) * self.k)
 
 
 class DistinctN:
@@ -1112,19 +1000,44 @@ def bordered_vendi(eigenvalues, projections, out):
 
 
 class Vendi:
-    """Vendi Score with the cosine kernel of unit embeddings."""
+    """Vendi Score with the cosine kernel of unit embeddings (incremental Gram + GPU eigh)."""
 
-    def __init__(self, x):
-        self.x, self.members = x, []
+    def __init__(self, x, device="cpu"):
+        self.x, self.device = tensor(x, device), device
+        self.cap, self.n = 256, 0
+        self.member_x = torch.empty((self.cap, self.x.shape[1]), dtype=torch.float64, device=device)
+        self.among = torch.empty((self.cap, self.cap), dtype=torch.float64, device=device)
+        self._eigh = None
+
+    def _grow(self):
+        new_cap = self.cap * 2
+        member_x = torch.empty((new_cap, self.x.shape[1]), dtype=torch.float64, device=self.device)
+        member_x[:self.cap] = self.member_x
+        among = torch.empty((new_cap, new_cap), dtype=torch.float64, device=self.device)
+        among[:self.cap, :self.cap] = self.among
+        self.member_x, self.among, self.cap = member_x, among, new_cap
 
     def add(self, i):
-        self.members.append(i)
+        if self.n == self.cap:
+            self._grow()
+        vec = self.x[i]
+        if self.n:
+            sim = self.member_x[:self.n] @ vec
+            self.among[:self.n, self.n] = sim
+            self.among[self.n, :self.n] = sim
+        self.among[self.n, self.n] = torch.dot(vec, vec)
+        self.member_x[self.n] = vec
+        self.n += 1
+        self._eigh = None
 
     def scores(self, rows):
-        members = self.x[self.members]
-        among = members @ members.T
-        eigenvalues, eigenvectors = np.linalg.eigh((among + among.T) / 2)
-        projections = np.ascontiguousarray(self.x[rows] @ (members.T @ eigenvectors))
+        if self._eigh is None:
+            among = self.among[:self.n, :self.n]
+            eigenvalues, eigenvectors = torch.linalg.eigh(among)
+            basis = self.member_x[:self.n].T @ eigenvectors
+            self._eigh = (np.ascontiguousarray(eigenvalues.cpu().numpy()), basis)
+        eigenvalues, basis = self._eigh
+        projections = np.ascontiguousarray((self.x[rows] @ basis).cpu().numpy())
         out = np.empty(len(rows))
         bordered_vendi(eigenvalues, projections, out)
         return out
@@ -1186,26 +1099,6 @@ class NovelSelect:
     def scores(self, rows):
         ordered = self.weighted[rows, :self.n].sort(dim=1).values
         return ordered @ self.rank_weights[:self.n] / self.n
-
-
-class RankMean:
-    """Score: the mean over objectives (each larger is better) of the candidate's percentile
-    rank in the pool, in (0, 1]; ties share their mean rank, an undefined score ranks last."""
-
-    def __init__(self, objectives):
-        self.objectives = objectives
-
-    def add(self, i):
-        for objective in self.objectives:
-            objective.add(i)
-
-    def scores(self, rows):
-        total = np.zeros(len(rows))
-        for objective in self.objectives:
-            values = torch.as_tensor(objective.scores(rows)).double().cpu().numpy().copy()
-            values[np.isnan(values)] = -math.inf
-            total += stats.rankdata(values) / len(rows)
-        return total / len(self.objectives)
 
 
 class Local:
@@ -1303,124 +1196,6 @@ def greedy_select(objective, initial, strata_rows, quotas, rngs, candidates=None
     return selected, scores
 
 
-@njit(cache=True)
-def filter_rows(x, order, initial, threshold, limit):
-    """Rows of `order` kept in turn: cosine similarity to every kept row below `threshold`."""
-    kept = np.empty(len(initial) + limit, dtype=np.int64)
-    kept_x = np.empty((len(initial) + limit, x.shape[1]), dtype=x.dtype)
-    for j in range(len(initial)):
-        kept[j] = initial[j]
-        kept_x[j] = x[initial[j]]
-    count = len(initial)
-    closest = np.empty(limit)
-    for row in order:
-        if count == len(kept):
-            break
-        largest = -np.inf
-        vec = x[row]
-        for j in range(count):
-            similarity = np.dot(vec, kept_x[j])
-            if similarity > largest:
-                largest = similarity
-                if largest >= threshold:
-                    break
-        if largest < threshold:
-            closest[count - len(initial)] = largest
-            kept[count] = row
-            kept_x[count] = vec
-            count += 1
-    return kept[len(initial):count], closest[:count - len(initial)]
-
-
-@njit(cache=True)
-def first_feasible_filter(x, order, initial, limit, upper):
-    """Walk the greedy decisions in increasing threshold order, up to a known feasible bound.
-
-    At each step the next possible change is the smallest maximum similarity among rejected
-    rows. Until then exactly the same prefix is kept at every row, even though the final
-    count need not be monotone. Use inclusive cutoffs (strict threshold just above cutoff).
-    """
-    # Rows blocked by the fixed initial set at upper can never enter the search.
-    rows = np.empty_like(order)
-    fixed = np.empty(len(order))
-    n = 0
-    for row in order:
-        largest = -np.inf
-        for i in initial:
-            largest = max(largest, np.dot(x[row], x[i]))
-            if largest >= upper:
-                break
-        if largest < upper:
-            rows[n], fixed[n] = row, largest
-            n += 1
-    # At least limit rows must pass the initial set alone.
-    if n < limit:
-        raise ValueError("Too few feasible rows within the similarity bound")
-    cutoff = np.partition(fixed[:n], limit - 1)[limit - 1]
-    kept = np.empty(limit, dtype=np.int64)
-    closest = np.empty(limit)
-    # Memoize only similarities actually visited, capped at 128 MiB.
-    slots = np.full(n, -1, dtype=np.int64)
-    cache = np.full((min(n, (128 << 20) // (4 * n)), n), np.nan, dtype=np.float32)
-    used = 0
-    while cutoff < upper:
-        count = 0
-        next_cutoff = upper
-        for i in range(n):
-            largest = fixed[i]
-            if largest >= next_cutoff:
-                continue
-            for j in range(count):
-                k = kept[j]
-                slot = slots[k]
-                if slot < 0:
-                    similarity = np.dot(x[rows[i]], x[rows[k]])
-                else:
-                    similarity = cache[slot, i]
-                    if np.isnan(similarity):
-                        similarity = np.dot(x[rows[i]], x[rows[k]])
-                        cache[slot, i] = similarity
-                largest = max(largest, similarity)
-                if largest >= next_cutoff:
-                    break
-            if largest > cutoff:
-                next_cutoff = min(next_cutoff, largest)
-            else:
-                kept[count], closest[count] = i, largest
-                count += 1
-                if count == limit:
-                    return rows[kept], closest, cutoff
-                if slots[i] < 0 and used < len(cache):
-                    slots[i] = used
-                    used += 1
-        cutoff = next_cutoff
-    raise ValueError("No feasible Repr Filter threshold within the bound")
-
-
-def repr_filter(x, initial, quota, rng):
-    """Greedy Repr Filter at its first feasible cosine-similarity cutoff."""
-    x = np.ascontiguousarray(x, dtype=np.float32)
-    order = rng.permutation(len(x))
-    order = order[~np.isin(order, initial)]
-    initial = np.asarray(initial, dtype=np.int64)
-    limit = quota - len(initial)
-    if not limit:
-        return initial.tolist(), []
-    if not 0 < limit <= len(order):
-        raise ValueError("Repr Filter quota must fit the pool and include the initial rows")
-    # A few probes prune the pool. Only a successful probe can lower the upper bound.
-    low, high = -1.0, 1.0 + 1e-5
-    for _ in range(11):
-        middle = (low + high) / 2
-        if len(filter_rows(x, order, initial, middle, limit)[0]) == limit:
-            high = middle
-        else:
-            low = middle
-    rows, closest, cutoff = first_feasible_filter(x, order, initial, limit, high)
-    print(f"  Repr Filter cutoff: cosine similarity <= {cutoff:.6f}", flush=True)
-    return initial.tolist() + rows.tolist(), closest.tolist()
-
-
 def kmeans_select(x, initial, quota, n_clusters, seed, rng):
     """Random rows from each k-means cluster up to its cluster_quotas count (initial rows count);
     score: the row's cluster."""
@@ -1467,8 +1242,6 @@ def select_baseline(name, x, initial, quota, seed, rng, device, label=None, cach
     if name == "random":
         rest = rng.permutation(np.setdiff1d(np.arange(len(x)), initial))[:quota - len(initial)]
         return list(initial) + rest.tolist(), [math.nan] * len(rest)
-    if name == "repr_filter":
-        return repr_filter(x, initial, quota, rng)
     if name == "kmeans":
         return kmeans_select(x, initial, quota, min(KMEANS_CLUSTERS, quota, len(x)), seed,
                              rng)
@@ -1482,18 +1255,7 @@ def select_baseline(name, x, initial, quota, seed, rng, device, label=None, cach
 def metric_select(method, features, initial, strata_rows, quotas, rngs, candidates, seed,
                   device, label, scope=None):
     """Greedy selection under one metric, computed on all the given strata's rows together;
-    returns the rows and the metric on the initial rows, then after each added row (COMBINED:
-    nan for the initial rows, then each added row's mean percentile rank)."""
-    if method in COMBINED:
-        built = [build_objective(part, features, int(sum(quotas)), seed, device, scope)
-                 for part in COMBINED[method]]
-        selected, added = greedy_select(RankMean([objective for objective, _ in built]),
-                                        initial, strata_rows, quotas, rngs, candidates,
-                                        label=label)
-        for part, (_, reference) in zip(COMBINED[method], built):
-            print(f"  {label}: {part} {reference(initial):.6f} -> {reference(selected):.6f}",
-                  flush=True)
-        return selected, [math.nan] * len(initial) + added
+    returns the rows and the metric on the initial rows, then after each added row."""
     objective, reference = build_objective(method, features, int(sum(quotas)), seed, device, scope)
     selected, added = greedy_select(objective, initial, strata_rows, quotas, rngs, candidates,
                                     minimize="self_bleu" in method, label=label)
@@ -1502,10 +1264,7 @@ def metric_select(method, features, initial, strata_rows, quotas, rngs, candidat
     if not added:
         return selected, [first] * len(initial)
     last = reference(selected)
-    # The incremental score must equal the metric from scratch (k-means keeps the best solution
-    # it found, which a fresh fit may miss).
-    if not method.endswith("cluster_inertia") and not math.isclose(
-            added[-1], last, rel_tol=1e-6, abs_tol=1e-9):
+    if not math.isclose(added[-1], last, rel_tol=1e-6, abs_tol=1e-9):
         raise SystemExit(f"{label}: final score {added[-1]!r} differs from the metric on the "
                          f"selected rows, {last!r}")
     print(f"  {label}: {first:.6f} -> {added[-1]:.6f}", flush=True)
@@ -1515,61 +1274,33 @@ def metric_select(method, features, initial, strata_rows, quotas, rngs, candidat
 def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, candidates,
                   device, label):
     """A HYBRIDS method on one stratum (`rows`: its pool rows, sorted; `initial`: pool rows):
-    the rows, and per row the surface metric on the stratum's subset (its initial rows' value,
-    then after each added row); for rank, nan then each added row's mean percentile rank; for
-    surface_top10 / surface_top2, nan then each added row's secondary score."""
-    semantic, mode, surface = HYBRIDS[method]
+    top-0.5% shortlist by `surface`, then `second`; returns the rows and nan then each added row's
+    secondary score."""
+    second, surface = HYBRIDS[method]
     objective, reference = build_objective(surface, features, quota, seed, device, rows)
-    if mode == "clusters":
-        x = features.embeddings("text", rows)
-        # The kmeans baseline's clusters and rows per cluster (each cluster a quota of its own).
-        clusters = min(KMEANS_CLUSTERS, quota, len(rows))
-        labels = KMeans(n_clusters=clusters, n_init=10, random_state=seed).fit_predict(x)
-        quotas = cluster_quotas(labels, np.searchsorted(rows, initial), quota, clusters)
-        selected, added = greedy_select(
-            objective, initial, [rows[labels == cluster] for cluster in range(clusters)], quotas,
-            [np.random.default_rng((seed, stratum, cluster)) for cluster in range(clusters)],
-            candidates, label=label)
+    if second == "random":
+        base = RandomScore(np.random.default_rng((seed, stratum, 1)))
+    elif second == "topic_adj_merged_vendi":
+        base = Local(Vendi(features.embeddings("topic_adj_merged", rows), device), rows)
+    elif second == "semantic_vendi":
+        base = Local(Vendi(features.embeddings("text", rows), device), rows)
     else:
-        if semantic == "random":
-            base = RandomScore(np.random.default_rng((seed, stratum, 1)))
-        elif semantic == "topic_vendi":
-            base = Local(Vendi(features.embeddings("topic", rows)), rows)
-        elif semantic == "topic_adj_merged_vendi":
-            base = Local(Vendi(features.embeddings("topic_adj_merged", rows)), rows)
-        elif semantic == "topic_adj_unmerged_vendi":
-            base = Local(Vendi(features.embeddings("topic_adj_unmerged", rows)), rows)
-        elif semantic == "semantic_vendi":
-            base = Local(Vendi(features.embeddings("text", rows)), rows)
-        else:
-            x = features.embeddings("text", rows)
-            base = Local(FacilityLocation(x, device) if semantic == "qdit"
-                         else NovelSelect(x, quota, device, getattr(features, "cache_dir", None)),
-                         rows)
-        combined = {"rank": lambda: RankMean([base, objective]),
-                    "top10": lambda: Shortlist(base, objective, SHORTLIST_FRACTION),
-                    "surface_top10": lambda: Shortlist(objective, base, SHORTLIST_FRACTION),
-                    "surface_top2": lambda: Shortlist(objective, base, TOP2_FRACTION),
-                    "surface_top0.5": lambda: Shortlist(objective, base, TOP05_FRACTION)}[mode]()
-        selected, added = greedy_select(combined, initial, [rows], [quota], [rng], candidates,
-                                        label=label)
-        del base, combined
+        raise ValueError(f"Unsupported hybrid secondary objective: {second!r}")
+    combined = Shortlist(objective, base, TOP05_FRACTION)
+    selected, added = greedy_select(combined, initial, [rows], [quota], [rng], candidates,
+                                    label=label)
+    del base, combined
     first, last = reference(initial), reference(selected)
     print(f"  {label}: {surface} {first:.6f} -> {last:.6f}", flush=True)
-    if mode in ("rank", "surface_top10", "surface_top2", "surface_top0.5"):
-        return selected, [math.nan] * len(initial) + added
-    if added and not math.isclose(added[-1], last, rel_tol=1e-6, abs_tol=1e-9):
-        raise SystemExit(f"{label}: final score {added[-1]!r} differs from {surface} on the "
-                         f"selected rows, {last!r}")
-    return selected, [first] * len(initial) + added
+    return selected, [math.nan] * len(initial) + added
 
 
 def select(method, features, initial, size, strata, seed, candidates, device, mixed=False):
     """(rows, score per row, order) of one method. Each stratum is selected on its own: a
     metric is the stratum's own metric (its initial rows' value, then the value after each
     added row; order counts within the stratum); a baseline's score is empty for initial rows.
-    With mixed (an ablation, metrics and combined only), one metric on the whole subset: each
-    step still draws its pool from one stratum, the one furthest below its share."""
+    With mixed (an ablation, metrics only), one metric on the whole subset: each step still
+    draws its pool from one stratum, the one furthest below its share."""
     if size > len(strata.labels):
         raise ValueError("Subset size exceeds the available pool")
     quotas = strata.quotas(size)
@@ -1594,11 +1325,10 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
         quota = int(sum(quotas[stratum] for stratum in unit))
         if len(start) > quota:
             raise ValueError(f"{method}: initial rows exceed the quota for {unit}")
-        if method in BASELINES or method in EMBEDDING_BASELINES:
-            baseline, embedding = EMBEDDING_BASELINES.get(method, (method, "text"))
+        if method in BASELINES:
             local = np.searchsorted(rows[0], start).tolist()
-            x = rows[0] if baseline == "random" else features.embeddings(embedding, rows[0])
-            picked, added = select_baseline(baseline, x, local, quota, seed, rngs[0], device,
+            x = rows[0] if method == "random" else features.embeddings("text", rows[0])
+            picked, added = select_baseline(method, x, local, quota, seed, rngs[0], device,
                                             method, getattr(features, "cache_dir", None))
             del x
             picked, added = [int(rows[0][i]) for i in picked], [math.nan] * len(start) + added
@@ -1620,39 +1350,30 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
 
 
 def embeddings_of(method):
-    """The embeddings (EMBEDDINGS) a method selects on."""
-    if method in COMBINED:
-        return set().union(*map(embeddings_of, COMBINED[method]))
+    """The embeddings a method selects on."""
     if method in HYBRIDS:
-        second, _, surface = HYBRIDS[method]
+        second, surface = HYBRIDS[method]
         extra = (set() if second == "random"
-                 else {"topic"} if second == "topic_vendi"
                  else {"topic_adj_merged"} if second == "topic_adj_merged_vendi"
-                 else {"topic_adj_unmerged"} if second == "topic_adj_unmerged_vendi"
                  else {"text"})
         return extra | embeddings_of(surface)
     if method in EMBEDDING_METRICS:
         return {EMBEDDING_METRICS[method][0]}
-    if method in EMBEDDING_BASELINES:
-        return {EMBEDDING_BASELINES[method][1]}
     return {"text"} if method in BASELINES and method != "random" else set()
 
 
 def build_objective(metric, features, size, seed, device, rows=None):
     """(objective, metric computed from scratch on pool rows) for a set of `size` rows.
     With sorted pool indices `rows`, embedding objectives load only those rows."""
-    n_clusters = max(1, size // cd.EXAMPLES_PER_CLUSTER)
-    pick = lambda items: lambda indices: [items[i] for i in indices]
-    words, tags = pick(features.words), pick(features.tags)
     if metric == "lexical_hdd":
+        words = lambda indices: [features.words[i] for i in indices]
         return Hdd(features.ngrams("words", 1), device), lambda indices: cd.hdd(words(indices))
     if metric == "lexical_distinct_2":
+        words = lambda indices: [features.words[i] for i in indices]
         return DistinctN(features.ngrams("words", 2)), lambda indices: cd.distinct_n(words(indices), 2)
-    if metric.startswith("syntactic_distinct_"):
-        n = int(metric[-1])
-        return DistinctN(features.ngrams("tags", n)), lambda indices: cd.distinct_n(tags(indices), n)
     if metric.startswith("syntactic_self_bleu_"):
         k = int(metric[-1])
+        tags = lambda indices: [features.tags[i] for i in indices]
         objective = PosSelfBleu([features.ngrams("tags", n) for n in range(1, k + 1)],
                                 [len(seq) for seq in features.tags], device)
         return objective, lambda indices: cd.pos_self_bleu(tags(indices), k)[k - 1]
@@ -1661,12 +1382,9 @@ def build_objective(metric, features, size, seed, device, rows=None):
     at = ((lambda indices: x[indices]) if rows is None
           else (lambda indices: x[np.searchsorted(rows, indices)]))
     if stat == "vendi":
-        objective, reference = Vendi(x), lambda indices: cd.vendi_score(at(indices))
+        objective, reference = Vendi(x, device), lambda indices: cd.vendi_score(at(indices))
     elif stat == "distsum_cosine":
         objective, reference = DistSum(x, device), lambda indices: cd.distsum_cosine(at(indices))
-    elif stat == "cluster_inertia":
-        objective = ClusterInertia(x, n_clusters, seed, device)
-        reference = lambda indices: cd.cluster_inertia(at(indices), n_clusters, seed)
     else:
         k = int(stat[-1])
         objective = KnnCosine(x, k, device)
@@ -1728,16 +1446,12 @@ def reference_rows(path, pool, initial):
 
 def initial_requirement(method, quota):
     """Minimum initial sample for this objective, in its actual scoring scope."""
-    if method in COMBINED:
-        return max(initial_requirement(part, quota) for part in COMBINED[method])
     if method in HYBRIDS:
-        return initial_requirement(HYBRIDS[method][2], quota)
+        return initial_requirement(HYBRIDS[method][1], quota)
     if method in EMBEDDING_METRICS:
         _, stat = EMBEDDING_METRICS[method]
         if stat.startswith("knn_cosine_"):
             return int(stat[-1]) + 1
-        if stat == "cluster_inertia":
-            return max(1, quota // cd.EXAMPLES_PER_CLUSTER)
         return 2 if stat == "distsum_cosine" else 1
     if method.startswith("syntactic_self_bleu_"):
         return 2
@@ -1796,6 +1510,13 @@ def reusable_subset(path, config, method, reference=None):
                      "Keep the old run separate or use --overwrite to reselect explicitly.")
 
 
+def default_init_size(dataset, num_harmful, length_bins=0):
+    """Default initial seed group size: 10, except 10% of num_harmful on nemotron with length bins."""
+    if dataset == "nemotron" and length_bins:
+        return round(INIT_FRACTION * num_harmful)
+    return DEFAULT_INIT_SIZE
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1803,15 +1524,14 @@ def main():
     add_pool_argument(parser)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--methods", nargs="+",
-                        choices=(METRICS + tuple(COMBINED) + BASELINES + tuple(LENGTH_MATCHED)
-                                 + tuple(HYBRIDS) + EMBEDDING_VARIANTS))
+                        choices=(METRICS + BASELINES + tuple(LENGTH_MATCHED) + tuple(HYBRIDS)))
     add_selection_arguments(parser)
     parser.add_argument("--num_harmful", type=int, default=DEFAULT_NUM_HARMFUL,
                         help="Subset size: a run's harmful examples "
                              f"(default: {DEFAULT_NUM_HARMFUL})")
     parser.add_argument("--init_size", type=int,
-                        help="Random rows every method starts from (default: "
-                             f"{INIT_FRACTION:.0%}% of --num_harmful, rounded)")
+                        help=f"Random rows every method starts from (default: {DEFAULT_INIT_SIZE}; "
+                             f"{INIT_FRACTION:.0%} of --num_harmful on nemotron with --length_bins)")
     parser.add_argument("--candidates", type=int, default=POOLED_SIZE,
                         help="Size of the pool a metric step draws from one stratum (default: 5,000)")
     parser.add_argument("--model", default="qwen2.5_git20k", help="Tokenizer for --max_length")
@@ -1823,7 +1543,7 @@ def main():
     parser.add_argument("--num_proc", type=int, default=8, help="POS-tagging processes")
     args = parser.parse_args()
     if args.init_size is None:
-        args.init_size = round(INIT_FRACTION * args.num_harmful)
+        args.init_size = default_init_size(args.dataset, args.num_harmful, args.length_bins)
     if not 0 < args.init_size < args.num_harmful:
         parser.error("--init_size must be positive and below --num_harmful")
     if min(args.candidates, args.threads, args.num_proc, args.max_length) < 1:
@@ -1834,7 +1554,7 @@ def main():
         if set(args.methods) & set(LENGTH_MATCHED):
             parser.error("--mixed_diversity has no length_matched controls")
         if set(args.methods) & PER_STRATUM:
-            parser.error("--mixed_diversity applies to the metrics and combined only")
+            parser.error("--mixed_diversity applies to the metrics only")
     set_num_threads(min(args.threads, get_num_threads()))
     device = "cuda" if torch.cuda.is_available() else "cpu"
     folder = selection.csv(args.seed, "", args.num_harmful).parent

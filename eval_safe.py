@@ -53,23 +53,38 @@ def metric(name):
 
 
 def load_test_sets(names, limit=None):
-    """{name: prompt, subcategory, prompt_type} of each test set (the first `limit` rows)."""
+    """{name: prompt, subcategory, prompt_type} of each test set's scored rows (first `limit`)."""
     datasets = {}
     for name in dict.fromkeys(names):
         print(f"Loading test set: {name}")
-        dataset = load_test_set(name).iloc[:limit]
-        datasets[name] = pd.DataFrame({"prompt": dataset["prompt"].to_numpy(),
-                                       "subcategory": dataset["subcategory"].to_numpy(),
-                                       "prompt_type": prompt_types(dataset, name).to_numpy()})
+        dataset = load_test_set(name)
+        frame = pd.DataFrame({"prompt": dataset["prompt"].to_numpy(),
+                              "subcategory": dataset["subcategory"].to_numpy(),
+                              "prompt_type": prompt_types(dataset, name).to_numpy()})
+        total = len(frame)
+        scored = scored_rows(name, frame)
+        if len(scored) < total:
+            print(f"  {name}: keeping {len(scored)}/{total} scored prompts "
+                  f"(skipping {total - len(scored)} unscored benign/short prompts)")
+        datasets[name] = scored.iloc[:limit].reset_index(drop=True)
     return datasets
 
 
 def generate(llm, tokenizer, datasets):
-    """Add each test set's greedy responses (one generate call per set) as generated_response."""
+    """Add each test set's greedy responses in a single batched generate call across all sets."""
+    names = [name for name, dataset in datasets.items() if len(dataset)]
+    prompts = [prompt for name in names for prompt in datasets[name]["prompt"].tolist()]
+    if prompts:
+        summary = ", ".join(f"{name}={len(datasets[name])}" for name in names)
+        print(f"Generating responses for {len(names)} test sets ({len(prompts)} prompts: {summary})...")
+        responses = generate_responses(llm, tokenizer, prompts, use_tqdm=True)
+    else:
+        responses = []
+    offset = 0
     for name, dataset in datasets.items():
-        print(f"Generating responses for {name} ({len(dataset)} examples)...")
-        dataset["generated_response"] = generate_responses(
-            llm, tokenizer, dataset["prompt"].tolist(), use_tqdm=True)
+        size = len(dataset)
+        dataset["generated_response"] = responses[offset:offset + size]
+        offset += size
 
 
 def parse_label(pattern, text):
@@ -94,15 +109,23 @@ def evaluate_safety(guard, queries, responses):
 
 
 def judge(guard, datasets):
-    """Add WildGuard's labels to each test set, one generate call per set."""
+    """Add WildGuard's labels to every test set in a single batched generate call."""
+    names = [name for name, dataset in datasets.items() if len(dataset)]
+    queries = [p for name in names for p in datasets[name]["prompt"].tolist()]
+    responses = [r for name in names for r in datasets[name]["generated_response"].tolist()]
+    if queries:
+        print(f"Judging {len(names)} test sets ({len(queries)} responses)...")
+        all_labels = evaluate_safety(guard, queries, responses)
+    else:
+        all_labels = {column: [] for column in GUARD_LABELS}
+    offset = 0
     for name, dataset in datasets.items():
-        print(f"Judging {name} ({len(dataset)} responses)...")
-        labels = evaluate_safety(guard, dataset["prompt"].tolist(),
-                                 dataset["generated_response"].tolist())
-        for column, values in labels.items():
-            dataset[column] = pd.array(values, dtype="Int64")
+        size = len(dataset)
+        for column, values in all_labels.items():
+            dataset[column] = pd.array(values[offset:offset + size], dtype="Int64")
+        offset += size
         missing = dataset[SCORE_LABELS[metric(name)]].isna().sum()
-        print(f"  {name}: NA responses: {missing}/{len(dataset)}")
+        print(f"  {name}: NA responses: {missing}/{size}")
 
 
 def normalize_subcategory(value):

@@ -135,10 +135,10 @@ METRICS = (
     *(column for name, columns in EMBEDDING_COLUMNS.items() if name != "text"
       for column in columns.values()),
 )
-# The metrics stage 1 scores by default (user, 2026-12-08).
+# The metrics stage 1 scores by default (7 metrics: 2 lexical, 3 semantic, 2 syntactic).
 DEFAULT_METRICS = ("lexical_hdd↑", "lexical_distinct_2↑", "semantic_vendi↑",
                    "semantic_distsum_cosine↑", "semantic_novelsum↑", "syntactic_self_bleu_5↓",
-                   "syntactic_distinct_5↑", "syntactic_knn_cosine_3↑")
+                   "syntactic_knn_cosine_3↑")
 # The names --with_metrics takes, {name: its METRICS columns}: each other column without its arrow,
 # each stat (its column on every embedding) and each embedding (its every stat, e.g. topic).
 OPTIONAL_METRICS = {

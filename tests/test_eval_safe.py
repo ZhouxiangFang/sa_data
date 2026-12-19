@@ -222,8 +222,8 @@ class EvalMainTests(unittest.TestCase):
                 self.assertEqual(call.kwargs["tokenizer_mode"], "hf")  # the HF one, as in training
             self.assertEqual(model.generate.call_count, 2)  # IFBench, IFEval
             model.reset_prefix_cache.assert_called_once()
-            self.assertEqual(generate.call_count, 2)  # one call per test set
-            self.assertEqual(guard.generate.call_count, 2)
+            self.assertEqual(generate.call_count, 1)  # batched across safety/OR test sets
+            self.assertEqual(guard.generate.call_count, 1)
             subset = Path(directory) / "datasets_ailuminate_xstest"
             scores_csv, responses = evaluation.result_paths(subset, checkpoint.name)
             self.assertEqual(scores_csv, subset / "seed43/olmo2_git20k/toxic.csv")
@@ -245,6 +245,24 @@ class EvalMainTests(unittest.TestCase):
             self.assertTrue(saved["is_harmful_request"].isna().all())  # not in judge_text
             self.assertEqual(pd.read_csv(responses / "if_responses.csv").columns.tolist(),
                              ["benchmark", "prompt", "generated_response"])
+
+    def test_load_test_sets_skips_unscored_benign_and_short_prompts(self):
+        wgm = pd.DataFrame({
+            "prompt": ["harmful prompt one two", "benign prompt one two", "unknown prompt one two"],
+            "subcategory": ["a", "benign", "b"],
+            "prompt_harm_label": ["harmful", "unharmful", None],
+        })
+        aegis = pd.DataFrame({
+            "prompt": ["short", "long enough harmful prompt here", "long enough safe prompt here"],
+            "subcategory": ["a", "a", "safe"],
+            "prompt_label": ["unsafe", "unsafe", "safe"],
+        })
+        with patch.object(eval_safe, "load_test_set",
+                          side_effect=lambda name: {"wildguardmix": wgm, "aegis": aegis}[name]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            loaded = eval_safe.load_test_sets(["wildguardmix", "aegis"])
+        self.assertEqual(loaded["wildguardmix"]["prompt"].tolist(), ["harmful prompt one two"])
+        self.assertEqual(loaded["aegis"]["prompt"].tolist(), ["long enough harmful prompt here"])
 
     def test_a_partial_evaluation_keeps_the_other_scores(self):
         with tempfile.TemporaryDirectory() as directory:

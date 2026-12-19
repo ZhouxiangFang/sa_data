@@ -62,9 +62,9 @@ SHORT_DATASETS = ("nemotron",)
 # Selection and job planning use the same list, independent of old CSVs on disk.
 DEFAULT_OBJECTIVES = ("lexical_hdd", "lexical_distinct_2", "semantic_vendi",
                       "semantic_distsum_cosine", "syntactic_self_bleu_5",
-                      "syntactic_distinct_5", "syntactic_knn_cosine_3")
-DEFAULT_BASELINES = ("random", "repr_filter", "kmeans", "qdit_5k", "kcenter_greedy_5k",
-                     "novelselect_5k")
+                      "syntactic_knn_cosine_3")
+DEFAULT_PROPOSED = ("knn_3_top0.5_semantic_vendi",)
+DEFAULT_BASELINES = ("random", "kmeans", "qdit_5k", "kcenter_greedy_5k", "novelselect_5k")
 DEFAULT_SEED = 43
 DEFAULT_NUM_HARMFUL = 500  # harmful examples per run (the size of a run; mixture_counts)
 DEFAULT_MIXTURE = (1, 2, 2)  # harmful : benign : general weights (mixture_counts)
@@ -683,8 +683,8 @@ class Selection:
             return DEFAULT_OBJECTIVES
         # Length bins can depend on the response even for random.
         if self.with_response and not self.length_bins:
-            return DEFAULT_OBJECTIVES + DEFAULT_BASELINES[1:]
-        return DEFAULT_OBJECTIVES + DEFAULT_BASELINES
+            return DEFAULT_OBJECTIVES + DEFAULT_PROPOSED + DEFAULT_BASELINES[1:]
+        return DEFAULT_OBJECTIVES + DEFAULT_PROPOSED + DEFAULT_BASELINES
 
     def __post_init__(self):
         if self.response_label_filter == "refusal" and self.dataset != DATASET:

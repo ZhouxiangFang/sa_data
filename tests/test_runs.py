@@ -233,7 +233,7 @@ class PoolTests(unittest.TestCase):
                                  list(expected))
 
     def test_stage2_methods_follow_the_scoring_scope(self):
-        self.assertEqual(len(helper.Selection("merged").default_methods()), 13)
+        self.assertEqual(len(helper.Selection("merged").default_methods()), 12)
         self.assertEqual(helper.Selection("merged", mixed_diversity=True).default_methods(),
                          helper.DEFAULT_OBJECTIVES)
         self.assertNotIn("random", helper.Selection("merged", with_response=True).default_methods())

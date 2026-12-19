@@ -70,8 +70,6 @@ class ObjectiveTests(unittest.TestCase):
         features = FakeFeatures()
         members, candidates = list(range(0, 40, 2)), np.array([1, 3, 57, 58, 59, 41])
         for metric in sd.METRICS:
-            if metric == "semantic_cluster_inertia":
-                continue  # a k-means search, checked below
             with self.subTest(metric=metric):
                 objective, reference = sd.build_objective(metric, features, 600, 0, DEVICE)
                 for member in members:
@@ -80,41 +78,17 @@ class ObjectiveTests(unittest.TestCase):
                 expected = [reference(members + [int(c)]) for c in candidates]
                 np.testing.assert_allclose(got, expected, rtol=1e-9, atol=1e-12)
 
-    def test_rank_mean_averages_each_objectives_percentile_rank(self):
-        a, b = Fixed([0.1, 0.9, 0.5, 0.5, np.nan]), Fixed([30.0, 10.0, 20.0, 40.0, 50.0])
-        objective = sd.RankMean([a, b])
-        objective.add(2)
-        self.assertEqual((a.added, b.added), ([2], [2]))
-        # Ranks among the 5: a 2, 5, 3.5, 3.5, 1 (nan last); b 3, 1, 2, 4, 5.
-        np.testing.assert_allclose(objective.scores(np.arange(5)),
-                                   [0.5, 0.6, 0.55, 0.75, 0.6])
-
-    def test_combined_selects_by_its_parts(self):
-        features = FakeFeatures(100)
-        strata = sd.Strata(["vanilla"] * 70 + ["adversarial"] * 30)
-        initial = strata.initial(12, 43)
-        for (method, parts), mixed in itertools.product(sd.COMBINED.items(), (False, True)):
-            with self.subTest(method=method, mixed=mixed), \
-                    mock.patch.object(sd, "build_objective", wraps=sd.build_objective) as spy:
-                selected, scores, orders = sd.select(method, features, initial, 30, strata, 43,
-                                                     20, DEVICE, mixed)
-                self.assertEqual({call.args[0] for call in spy.call_args_list}, set(parts))
-                self.assertEqual(len(set(selected)), 30)
-                self.assertEqual(np.bincount(strata.labels[selected]).tolist(), [21, 9])
-                added = [score for score, order in zip(scores, orders) if order]
-                self.assertTrue(np.isnan([s for s, o in zip(scores, orders) if not o]).all())
-                self.assertTrue(all(0 < score <= 1 for score in added))
-
-    def test_cluster_inertia_never_scores_above_a_fresh_fit(self):
-        features = FakeFeatures()
-        objective, reference = sd.build_objective("semantic_cluster_inertia", features, 600, 0,
-                                                  DEVICE)
-        members = list(range(30))
-        for member in members:
-            objective.add(member)
-        self.assertLessEqual(objective.value(), reference(members) + 1e-9)
-        scores = objective.scores(np.arange(30, 40)).numpy()
-        self.assertTrue(np.isfinite(scores).all())
+    def test_incremental_knn_and_vendi_match_reference_across_buffer_growth(self):
+        features = FakeFeatures(300)
+        members, candidates = list(range(270)), np.array([270, 275, 297, 298, 299])
+        for metric in ("syntactic_knn_cosine_3", "semantic_vendi"):
+            with self.subTest(metric=metric):
+                objective, reference = sd.build_objective(metric, features, 300, 0, DEVICE)
+                for member in members:
+                    objective.add(member)
+                got = np.asarray(sd.torch.as_tensor(objective.scores(candidates)).double())
+                expected = [reference(members + [int(c)]) for c in candidates]
+                np.testing.assert_allclose(got, expected, rtol=1e-9, atol=1e-11)
 
 
 class SelectionTests(unittest.TestCase):
@@ -126,30 +100,12 @@ class SelectionTests(unittest.TestCase):
         names = ["v1", "v2", "a1", "a2"]
         strata = sd.Strata(names * 12, names, {name: name[0] for name in names})
         starts, quotas = strata.quotas(8), strata.quotas(24)
-        sd.validate_initial(strata, starts, quotas, sd.DEFAULT_METHODS, False)
+        sd.validate_initial(strata, starts, quotas, sd.METRICS + sd.BASELINES, False)
         sd.validate_initial(strata, starts, quotas, ["syntactic_knn_cosine_3"], True)
         single = sd.Strata(names * 12, names)
         sd.validate_initial(single, starts, quotas, ["lexical_distinct_2", "kmeans"], False)
         with self.assertRaisesRegex(ValueError, "needs 4"):
-            sd.validate_initial(single, starts, quotas, ["combined_distinct_2_knn_3"], False)
-
-    def test_repr_filter_finds_first_feasible_cutoff_even_when_count_decreases(self):
-        for seed in [21, 0, 1, 2, 3]:
-            x = sd.preprocessing.normalize(np.random.default_rng(seed).normal(size=(8, 3)))
-            x = x.astype(np.float32)
-            order = np.random.default_rng(43).permutation(len(x))
-            order = order[order != 0]
-            cutoffs = sorted({float(np.dot(a, b)) for a, b in itertools.combinations(x, 2)})
-            for cutoff in cutoffs:
-                expected, scores = sd.filter_rows(x, order, np.array([0]),
-                                                  np.nextafter(cutoff, np.inf), 3)
-                if len(expected) == 3:
-                    break
-            selected, actual = sd.repr_filter(x, [0], 4, np.random.default_rng(43))
-            self.assertEqual(selected, [0, *expected])
-            np.testing.assert_allclose(actual, scores)
-            if seed == 21:
-                self.assertLess(max(actual), 0.15)
+            sd.validate_initial(single, starts, quotas, ["knn_3_top0.5_semantic_vendi"], False)
 
     def test_resume_checks_settings_and_selected_contents(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(helper, "SAMPLES_DIR", Path(tmp)):
@@ -182,6 +138,10 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.strata.quotas(15).tolist(), [11, 4])  # 10.5 / 4.5: first on ties
         initial = self.strata.initial(10, 43)
         self.assertEqual(np.bincount(self.strata.labels[initial]).tolist(), [7, 3])
+        self.assertEqual(sd.default_init_size("merged", 400), 10)
+        self.assertEqual(sd.default_init_size("wildguardmix", 1600), 10)
+        self.assertEqual(sd.default_init_size("nemotron", 400, length_bins=0), 10)
+        self.assertEqual(sd.default_init_size("nemotron", 400, length_bins=4), 40)
 
     def test_already_full_stratum_keeps_its_initial_score(self):
         features = FakeFeatures(100)
@@ -259,11 +219,11 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(sorted(sd.POOLED_BASELINES),
                          ["kcenter_greedy_5k", "novelselect_5k", "qdit_5k"])
         # The default methods take the pooled versions instead of the whole-stratum ones, and
-        # leave out the optional metrics and the combined methods.
-        self.assertEqual(set(sd.METRICS + tuple(sd.COMBINED) + sd.BASELINES)
-                         - set(sd.DEFAULT_METHODS),
-                         {"qdit", "kcenter_greedy", "novelselect", *sd.OPTIONAL_METRICS,
-                          *sd.COMBINED})
+        # include the proposed hybrid.
+        self.assertEqual(set(sd.METRICS + sd.BASELINES) - set(sd.DEFAULT_METHODS),
+                         {"qdit", "kcenter_greedy", "novelselect"})
+        self.assertEqual(len(sd.DEFAULT_METHODS), 12)
+        self.assertIn("knn_3_top0.5_semantic_vendi", sd.DEFAULT_METHODS)
 
     def test_length_bins_are_equal_size_and_ordered_by_length(self):
         lengths = np.random.default_rng(1).integers(1, 6, 103)  # many ties
@@ -325,36 +285,13 @@ class SelectionTests(unittest.TestCase):
     def test_baselines_fill_each_stratum_from_its_own_rows(self):
         # qdit, kcenter_greedy, novelselect are covered in test_pooled_baselines_*; random above.
         initial = self.strata.initial(12, 43)
-        for name in ("kmeans", "repr_filter"):
-            with self.subTest(name=name):
-                selected, scores, orders = sd.select(name, self.features, initial, 30, self.strata,
-                                                     43, None, DEVICE)
-                self.assertEqual(sorted(row for row, order in zip(selected, orders) if not order),
-                                 sorted(initial))
-                self.assertEqual(len(set(selected)), 30)
-                self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
-                self.assertEqual(len(scores), 30)
-
-    def test_embedding_variants_select_on_their_embedding(self):
-        class Embedded(FakeFeatures):
-            def __init__(self, by_kind):
-                super().__init__(100)
-                self.by_kind = by_kind
-
-            def embeddings(self, kind, rows=slice(None)):
-                return self.by_kind[kind][rows]
-
-        other = FakeFeatures(100, seed=1).x
-        variants = Embedded({"text": self.features.x, "pos": self.features.x, "mixed_medium": other})
-        swapped = Embedded({"text": other, "pos": other})
-        initial = self.strata.initial(12, 43)
-        for variant, original in (("syntactic_mixed_medium_knn_cosine_3",
-                                   "syntactic_knn_cosine_3"),
-                                  ("novelselect_5k_mixed_medium", "novelselect_5k")):
-            with self.subTest(variant=variant):
-                self.assertEqual(
-                    sd.select(variant, variants, initial, 30, self.strata, 43, 20, DEVICE),
-                    sd.select(original, swapped, initial, 30, self.strata, 43, 20, DEVICE))
+        selected, scores, orders = sd.select("kmeans", self.features, initial, 30, self.strata,
+                                             43, None, DEVICE)
+        self.assertEqual(sorted(row for row, order in zip(selected, orders) if not order),
+                         sorted(initial))
+        self.assertEqual(len(set(selected)), 30)
+        self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
+        self.assertEqual(len(scores), 30)
 
 
 class HybridTests(unittest.TestCase):
@@ -384,89 +321,36 @@ class HybridTests(unittest.TestCase):
         recorded.add.assert_called_once_with(2)
         self.assertEqual(objective.scores([20, 3]).tolist(), [3, 0])
 
-    def test_hybrids_fill_each_stratum_by_the_surface_metric(self):
+    def test_knn_3_top05_hybrids(self):
         initial = self.strata.initial(12, 43)
-        self.assertFalse(set(sd.HYBRIDS) & set(sd.DEFAULT_METHODS))
-        # Cover every mode (clusters, rank, top10, surface_top10), semantic objective and surface.
-        sample = ("kmeans_distinct_2", "novelselect_rank_knn_3", "qdit_top10_distinct_2",
-                  "knn_3_top10_novelselect", "distinct_2_top10_qdit")
-        for name in sample:
-            _, mode, surface = sd.HYBRIDS[name]
+        self.assertEqual(set(sd.HYBRIDS), {
+            "knn_3_top0.5_semantic_vendi",
+            "knn_3_top0.5_topic_adj_merged_vendi",
+            "knn_3_top0.5_random",
+        })
+        for suffix, (second_cls, emb_kinds) in {
+            "random": (sd.RandomScore, {"pos"}),
+            "semantic_vendi": (sd.Vendi, {"pos", "text"}),
+            "topic_adj_merged_vendi": (sd.Vendi, {"pos", "topic_adj_merged"}),
+        }.items():
+            name = f"knn_3_top0.5_{suffix}"
             with self.subTest(name=name), \
-                    mock.patch.object(sd, "KMEANS_CLUSTERS", 3), \
-                    mock.patch.object(sd, "build_objective", wraps=sd.build_objective) as spy, \
                     mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as shortlist:
+                self.assertEqual(sd.embeddings_of(name), emb_kinds)
                 selected, scores, orders = sd.select(name, self.features, initial, 30,
                                                      self.strata, 43, 20, DEVICE)
-                self.assertEqual({call.args[0] for call in spy.call_args_list}, {surface})
-                self.assertEqual(sorted(row for row, order in zip(selected, orders)
-                                        if not order), sorted(initial))
                 self.assertEqual(len(set(selected)), 30)
                 self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
                 added = [score for score, order in zip(scores, orders) if order]
-                if mode == "rank":
-                    self.assertTrue(all(0 < score <= 1 for score in added))
-                elif mode == "surface_top10":  # the semantic objective's score
-                    self.assertTrue(np.isfinite(added).all())
-                    if name == "knn_3_top10_novelselect":
-                        first, second, fraction = shortlist.call_args.args
-                        self.assertIsInstance(first.objective, sd.KnnCosine)
-                        self.assertIsInstance(second.objective, sd.NovelSelect)
-                        self.assertEqual(fraction, 0.1)
-                else:  # the stratum's surface metric after the last row
-                    _, reference = sd.build_objective(surface, self.features, 30, 43, DEVICE)
-                    rows = self.strata.rows(1)
-                    self.assertAlmostEqual(scores[-1], reference(
-                        [row for row in selected if row in set(rows)]))
-
-    def test_kmeans_hybrid_keeps_the_kmeans_baselines_rows_per_cluster(self):
-        initial = self.strata.initial(12, 43)
-        with mock.patch.object(sd, "KMEANS_CLUSTERS", 3):
-            baseline = sd.select("kmeans", self.features, initial, 30, self.strata, 43, None,
-                                 DEVICE)[0]
-            hybrid = sd.select("kmeans_knn_3", self.features, initial, 30, self.strata, 43, 20,
-                               DEVICE)[0]
-        self.assertNotEqual(sorted(baseline), sorted(hybrid))
-        for stratum, quota in enumerate(self.strata.quotas(30)):
-            rows = self.strata.rows(stratum)
-            clusters = min(3, quota, len(rows))
-            labels = sd.KMeans(n_clusters=clusters, n_init=10, random_state=43).fit_predict(
-                self.features.x[rows])
-            count = lambda chosen: np.bincount(labels[np.searchsorted(
-                rows, [row for row in chosen if row in set(rows)])], minlength=clusters)
-            np.testing.assert_array_equal(count(hybrid), count(baseline))
-
-    def test_knn_3_top2_hybrids(self):
-        initial = self.strata.initial(12, 43)
-        for tag, frac in (("2", 0.02), ("0.5", 0.005)):
-            for suffix, (second_cls, emb_kinds) in {
-                "random": (sd.RandomScore, {"pos"}),
-                "qdit": (sd.FacilityLocation, {"pos", "text"}),
-                "novelselect": (sd.NovelSelect, {"pos", "text"}),
-                "topic_vendi": (sd.Vendi, {"pos", "topic"}),
-                "semantic_vendi": (sd.Vendi, {"pos", "text"}),
-                "topic_adj_merged_vendi": (sd.Vendi, {"pos", "topic_adj_merged"}),
-                "topic_adj_unmerged_vendi": (sd.Vendi, {"pos", "topic_adj_unmerged"}),
-            }.items():
-                name = f"knn_3_top{tag}_{suffix}"
-                with self.subTest(name=name), \
-                        mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as shortlist:
-                    self.assertEqual(sd.embeddings_of(name), emb_kinds)
-                    selected, scores, orders = sd.select(name, self.features, initial, 30,
-                                                         self.strata, 43, 20, DEVICE)
-                    self.assertEqual(len(set(selected)), 30)
-                    self.assertEqual(np.bincount(self.strata.labels[selected]).tolist(), [21, 9])
-                    added = [score for score, order in zip(scores, orders) if order]
-                    self.assertTrue(np.isfinite(added).all())
-                    first, second, fraction = shortlist.call_args.args
-                    self.assertIsInstance(first.objective, sd.KnnCosine)
-                    inner = second.objective if isinstance(second, sd.Local) else second
-                    self.assertIsInstance(inner, second_cls)
-                    self.assertEqual(fraction, frac)
-                    # Deterministic repeat
-                    selected2, _, _ = sd.select(name, self.features, initial, 30,
-                                                self.strata, 43, 20, DEVICE)
-                    self.assertEqual(selected, selected2)
+                self.assertTrue(np.isfinite(added).all())
+                first, second, fraction = shortlist.call_args.args
+                self.assertIsInstance(first.objective, sd.KnnCosine)
+                inner = second.objective if isinstance(second, sd.Local) else second
+                self.assertIsInstance(inner, second_cls)
+                self.assertEqual(fraction, 0.005)
+                selected2, _, _ = sd.select(name, self.features, initial, 30,
+                                            self.strata, 43, 20, DEVICE)
+                self.assertEqual(selected, selected2)
 
 
 class FeaturesTests(unittest.TestCase):
