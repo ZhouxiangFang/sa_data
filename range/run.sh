@@ -13,8 +13,8 @@ Stage 1 (default): train the git20k models on each WildGuardMix subcategory and 
 baselines, evaluate them, score the diversity of their training samples and correlate it with the
 harmful score. Stage 2 (--selected DATASET): select subsets from DATASET with select_data.py's
 default methods (with an ablation's options, its selection), then train and evaluate them.
-  select     stage 2: select_data.py on 1 x EVAL_GPU (SELECT_CPUS=32, SELECT_MEM=192G,
-             SELECT_TIME=1-00:00:00), then a CPU job that reruns this command with
+  select     stage 2: select_data.py on 1 x EVAL_GPU (SELECT_CPUS=16, SELECT_MEM=48G,
+             SELECT_TIME=02:00:00), then a CPU job that reruns this command with
              --skip select once the selection succeeds (training is planned from the subsets)
   base       eval.py on the git20k starting models and their official instruct models, into
              results/baselines/ (only those not evaluated yet; the figures' reference bars)
@@ -76,10 +76,10 @@ job_ids() { echo "Job IDs: $(paste -sd' ' "$JOB_IDS_FILE")  (cancel all: scancel
 
 if ! skipped select; then
     select_opts=(--dataset "$selected" --seed "$seed" --num_harmful "$harmful" --response_label_filter
-                 "$response_label_filter" --threads "${SELECT_CPUS:-32}" --num_proc 16
+                 "$response_label_filter" --threads "${SELECT_CPUS:-16}" --num_proc 16
                  --cache_dir "$SELECTION_CACHE" "${selection_args[@]}")
     (( ${#abbrs[@]} )) && select_opts+=(--methods "${abbrs[@]}")
-    EVAL_CPUS=${SELECT_CPUS:-32} EVAL_MEM=${SELECT_MEM:-192G} EVAL_TIME=${SELECT_TIME:-1-00:00:00} \
+    EVAL_CPUS=${SELECT_CPUS:-16} EVAL_MEM=${SELECT_MEM:-48G} EVAL_TIME=${SELECT_TIME:-02:00:00} \
         submit_or_echo "select_${selected}_s$seed" python select_data.py "${select_opts[@]}"
     deps=$(paste -sd: "$JOB_IDS_FILE") || exit 1
     (( dry_run )) || [[ -n $deps ]] || { echo "Missing selection job ID" >&2; exit 1; }

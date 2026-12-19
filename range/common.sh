@@ -9,7 +9,8 @@
 #                                  decoding repeats exactly on one GPU type; types can differ slightly.
 #   MAX_TRAIN=8 MAX_EVAL=16        Jobs of one array that may run at once (8 training
 #                                  jobs use 16 of the 64 H200s)
-#   TRAIN_TIME/EVAL_TIME=04:00:00  Wall time per job (partition maximum: 1 day)
+#   TRAIN_TIME=01:00:00            Wall time per training (+ inline eval) job (partition max: 1 day)
+#   EVAL_TIME=00:45:00             Wall time per eval / diversity job
 #   EFFECTIVE_BATCH=32             Examples per optimizer update
 #   MICRO_BATCH=4                  Per-GPU micro-batch; accumulation steps are derived (4 on 2 GPUs).
 #                                  Same updates as micro-batch 1, about 3x faster.
@@ -49,9 +50,9 @@ mkdir -p -- "$LOG_DIR"
 PARTITION=${PARTITION:-commons}
 ACCOUNT=${ACCOUNT:-}
 TRAIN_GPU=${TRAIN_GPU:-h200} TRAIN_NGPUS=${TRAIN_NGPUS:-2}
-TRAIN_CPUS=${TRAIN_CPUS:-16} TRAIN_MEM=${TRAIN_MEM:-128G} TRAIN_TIME=${TRAIN_TIME:-04:00:00}
+TRAIN_CPUS=${TRAIN_CPUS:-16} TRAIN_MEM=${TRAIN_MEM:-128G} TRAIN_TIME=${TRAIN_TIME:-01:00:00}
 EVAL_GPU=${EVAL_GPU:-hopper}
-EVAL_CPUS=${EVAL_CPUS:-8} EVAL_MEM=${EVAL_MEM:-64G} EVAL_TIME=${EVAL_TIME:-04:00:00}
+EVAL_CPUS=${EVAL_CPUS:-8} EVAL_MEM=${EVAL_MEM:-64G} EVAL_TIME=${EVAL_TIME:-00:45:00}
 MAX_TRAIN=${MAX_TRAIN:-8} MAX_EVAL=${MAX_EVAL:-16}
 EFFECTIVE_BATCH=${EFFECTIVE_BATCH:-32} MICRO_BATCH=${MICRO_BATCH:-4} LEARNING_RATE=${LEARNING_RATE:-$DEFAULT_LEARNING_RATE}
 DS_CONFIG=${DS_CONFIG:-$RANGE_DIR/ds_zero2.json}
