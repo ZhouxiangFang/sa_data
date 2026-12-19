@@ -327,13 +327,15 @@ class HybridTests(unittest.TestCase):
             "knn_3_top0.5_semantic_vendi",
             "knn_3_top0.5_topic_adj_merged_vendi",
             "knn_3_top0.5_random",
+            "semantic_vendi_top0.5_knn_3",
         })
-        for suffix, (second_cls, emb_kinds) in {
-            "random": (sd.RandomScore, {"pos"}),
-            "semantic_vendi": (sd.Vendi, {"pos", "text"}),
-            "topic_adj_merged_vendi": (sd.Vendi, {"pos", "topic_adj_merged"}),
+        for name, (first_cls, second_cls, emb_kinds) in {
+            "knn_3_top0.5_random": (sd.KnnCosine, sd.RandomScore, {"pos"}),
+            "knn_3_top0.5_semantic_vendi": (sd.KnnCosine, sd.Vendi, {"pos", "text"}),
+            "knn_3_top0.5_topic_adj_merged_vendi": (sd.KnnCosine, sd.Vendi,
+                                                    {"pos", "topic_adj_merged"}),
+            "semantic_vendi_top0.5_knn_3": (sd.Vendi, sd.KnnCosine, {"pos", "text"}),
         }.items():
-            name = f"knn_3_top0.5_{suffix}"
             with self.subTest(name=name), \
                     mock.patch.object(sd, "Shortlist", wraps=sd.Shortlist) as shortlist:
                 self.assertEqual(sd.embeddings_of(name), emb_kinds)
@@ -344,7 +346,7 @@ class HybridTests(unittest.TestCase):
                 added = [score for score, order in zip(scores, orders) if order]
                 self.assertTrue(np.isfinite(added).all())
                 first, second, fraction = shortlist.call_args.args
-                self.assertIsInstance(first.objective, sd.KnnCosine)
+                self.assertIsInstance(first.objective, first_cls)
                 inner = second.objective if isinstance(second, sd.Local) else second
                 self.assertIsInstance(inner, second_cls)
                 self.assertEqual(fraction, 0.005)

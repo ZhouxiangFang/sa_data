@@ -216,11 +216,12 @@ EMBEDDING_METRICS = {
 }
 TOP05_FRACTION = 0.005    # top0.5: top 0.5% of each pool (25 of 5k candidates)
 KMEANS_CLUSTERS = 10      # fixed clusters per stratum for the kmeans baseline
-# Two-stage hybrids: top-0.5% shortlist on syntactic_knn_cosine_3, then secondary objective.
+# Two-stage hybrids: (second_stage, first_stage), top-0.5% shortlist by first_stage then second_stage.
 HYBRIDS = {
     "knn_3_top0.5_semantic_vendi": ("semantic_vendi", "syntactic_knn_cosine_3"),
     "knn_3_top0.5_topic_adj_merged_vendi": ("topic_adj_merged_vendi", "syntactic_knn_cosine_3"),
     "knn_3_top0.5_random": ("random", "syntactic_knn_cosine_3"),
+    "semantic_vendi_top0.5_knn_3": ("syntactic_knn_cosine_3", "semantic_vendi"),
 }
 # Pools drop the prompts of every test set, opt-in ones too.
 TEST_SETS = safety_test_datasets + extra_safety_test_datasets + overrefusal_test_datasets
@@ -1274,24 +1275,22 @@ def metric_select(method, features, initial, strata_rows, quotas, rngs, candidat
 def hybrid_select(method, features, initial, rows, quota, stratum, seed, rng, candidates,
                   device, label):
     """A HYBRIDS method on one stratum (`rows`: its pool rows, sorted; `initial`: pool rows):
-    top-0.5% shortlist by `surface`, then `second`; returns the rows and nan then each added row's
+    top-0.5% shortlist by `first`, then `second`; returns the rows and nan then each added row's
     secondary score."""
-    second, surface = HYBRIDS[method]
-    objective, reference = build_objective(surface, features, quota, seed, device, rows)
+    second, first = HYBRIDS[method]
+    objective, reference = build_objective(first, features, quota, seed, device, rows)
     if second == "random":
         base = RandomScore(np.random.default_rng((seed, stratum, 1)))
     elif second == "topic_adj_merged_vendi":
         base = Local(Vendi(features.embeddings("topic_adj_merged", rows), device), rows)
-    elif second == "semantic_vendi":
-        base = Local(Vendi(features.embeddings("text", rows), device), rows)
     else:
-        raise ValueError(f"Unsupported hybrid secondary objective: {second!r}")
+        base, _ = build_objective(second, features, quota, seed, device, rows)
     combined = Shortlist(objective, base, TOP05_FRACTION)
     selected, added = greedy_select(combined, initial, [rows], [quota], [rng], candidates,
                                     label=label)
     del base, combined
-    first, last = reference(initial), reference(selected)
-    print(f"  {label}: {surface} {first:.6f} -> {last:.6f}", flush=True)
+    first_val, last_val = reference(initial), reference(selected)
+    print(f"  {label}: {first} {first_val:.6f} -> {last_val:.6f}", flush=True)
     return selected, [math.nan] * len(initial) + added
 
 
@@ -1352,11 +1351,11 @@ def select(method, features, initial, size, strata, seed, candidates, device, mi
 def embeddings_of(method):
     """The embeddings a method selects on."""
     if method in HYBRIDS:
-        second, surface = HYBRIDS[method]
+        second, first = HYBRIDS[method]
         extra = (set() if second == "random"
                  else {"topic_adj_merged"} if second == "topic_adj_merged_vendi"
-                 else {"text"})
-        return extra | embeddings_of(surface)
+                 else embeddings_of(second))
+        return extra | embeddings_of(first)
     if method in EMBEDDING_METRICS:
         return {EMBEDDING_METRICS[method][0]}
     return {"text"} if method in BASELINES and method != "random" else set()
@@ -1447,7 +1446,11 @@ def reference_rows(path, pool, initial):
 def initial_requirement(method, quota):
     """Minimum initial sample for this objective, in its actual scoring scope."""
     if method in HYBRIDS:
-        return initial_requirement(HYBRIDS[method][1], quota)
+        second, first = HYBRIDS[method]
+        second_min = (1 if second == "topic_adj_merged_vendi"
+                      else 0 if second == "random"
+                      else initial_requirement(second, quota))
+        return max(initial_requirement(first, quota), second_min)
     if method in EMBEDDING_METRICS:
         _, stat = EMBEDDING_METRICS[method]
         if stat.startswith("knn_cosine_"):
